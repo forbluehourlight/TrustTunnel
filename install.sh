@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # TrustTunnel VPS 一键部署与管理脚本
 # https://github.com/forbluehourlight/TrustTunnel
+#
+# 结构概览:
+#   部署层   quick / install      安装核心、签发证书、生成配置、启动服务
+#   配置层   edit / users / cert  在线修改参数，修改后自动重写配置并重启
+#   运维层   service / update     服务启停、日志、升级核心与脚本
+#   性能层   tune / doctor / speedtest  内核调优、体检、测速定位瓶颈
+#   输出层   surge                生成 Surge / 小火箭 / 官方客户端配置
 
 set -euo pipefail
 
 # ------------------------------- 全局常量 -------------------------------------
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/forbluehourlight/TrustTunnel/main/install.sh"
 UPSTREAM_REPO="TrustTunnel/TrustTunnel"
 FALLBACK_TT_VERSION="v1.3.1"
 DEFAULT_SELFSIGNED_SNI="edge.fast-gateway.net"
+SPEED_TEST_URL="https://speed.cloudflare.com/__down?bytes=52428800"
 
 INSTALL_DIR="/opt/trusttunnel"
 BIN_PATH="${INSTALL_DIR}/trusttunnel_endpoint"
@@ -57,7 +65,13 @@ ARG_AUTH_CODE=""
 ARG_SUBSCRIPTION=""
 ARG_SUB_PATH=""
 ARG_BBR=""
+ARG_IPV6=""
 ARG_VERSION=""
+
+# 运行时状态默认值，避免 set -u 下未定义
+CERT_MODE="" CONNECT_HOST="" SNI_HOST="" PORT="" PROTO_MODE="" ENABLE_H2="" ENABLE_H3=""
+AUTH_CODE="404" CERT_CHAIN="" CERT_KEY="" CERT_FINGERPRINT="" IPV6_AVAILABLE="false"
+ENABLE_SUB="false" SUB_PATH="/subscription" TT_VERSION="" SPEEDTEST_ENABLE="true" SPEEDTEST_PATH=""
 
 TMP_DIRS=()
 
@@ -65,8 +79,11 @@ TMP_DIRS=()
 cleanup() {
   local d
   for d in "${TMP_DIRS[@]:-}"; do
-    [[ -n "$d" && -d "$d" ]] && rm -rf "$d"
+    if [[ -n "$d" && -d "$d" ]]; then
+      rm -rf "$d"
+    fi
   done
+  return 0
 }
 trap cleanup EXIT
 
@@ -78,13 +95,15 @@ make_tmp_dir() {
 }
 
 info()    { echo -e "${CYAN}[INFO]${NC} $*"; }
-success() { echo -e "${GREEN}[OK]${NC} $*"; }
+success() { echo -e "${GREEN}[ OK ]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-err()     { echo -e "${RED}[ERR]${NC} $*" >&2; }
+err()     { echo -e "${RED}[ERR ]${NC} $*" >&2; }
 die()     { err "$*"; exit 1; }
-hr()      { echo -e "${DIM}--------------------------------------------------${NC}"; }
+hr()      { echo -e "${DIM}------------------------------------------------------------${NC}"; }
+tip()     { echo -e "${DIM}  $*${NC}"; }
+title()   { echo ""; echo -e "${BOLD}$*${NC}"; hr; }
 
-# 菜单模式返回 1 不退出进程，CLI 模式直接退出
+# 菜单内出错只返回上一级，命令行模式直接退出
 fail_or_return() {
   err "$*"
   if [[ "$IN_MENU" -eq 1 ]]; then
@@ -93,17 +112,27 @@ fail_or_return() {
   exit 1
 }
 
+with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
 require_root() {
-  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "请以 root 权限运行"
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "请以 root 权限运行，例如: sudo bash install.sh"
 }
 
 check_system() {
   [[ "$(uname -s)" == "Linux" ]] || die "仅支持 Linux 系统"
-  command -v systemctl >/dev/null 2>&1 || die "缺少 systemd"
+  command -v systemctl >/dev/null 2>&1 || die "缺少 systemd，本脚本需要 systemd 管理服务"
   case "$(uname -m)" in
     x86_64|amd64)  SYS_ARCH="x86_64" ;;
     aarch64|arm64) SYS_ARCH="aarch64" ;;
-    *) die "不支持的架构: $(uname -m)" ;;
+    *) die "不支持的 CPU 架构: $(uname -m)，官方仅提供 x86_64 与 aarch64" ;;
   esac
 }
 
@@ -130,7 +159,7 @@ pkg_install() {
     yum)    yum install -y -q "$@" >/dev/null ;;
     pacman) pacman -Sy --noconfirm --needed "$@" >/dev/null ;;
     zypper) zypper --non-interactive install -y "$@" >/dev/null ;;
-    *)      die "未知包管理器，请手动安装: $*" ;;
+    *)      die "无法识别包管理器，请手动安装: $*" ;;
   esac
 }
 
@@ -158,7 +187,7 @@ prompt_read() {
   fi
 
   if [[ -n "$default_val" ]]; then
-    printf "%b%s %b[%s]%b: " "$BOLD" "$prompt" "$DIM" "$default_val" "$NC" >&2
+    printf "%b%s %b[默认 %s]%b: " "$BOLD" "$prompt" "$DIM" "$default_val" "$NC" >&2
   else
     printf "%b%s%b: " "$BOLD" "$prompt" "$NC" >&2
   fi
@@ -194,12 +223,16 @@ prompt_confirm() {
     IFS= read -r ans || ans=""
   fi
   ans="${ans:-$default_yn}"
-  [[ "$ans" =~ ^[yY](es|ES)?$ ]]
+  [[ "$ans" =~ ^[yY]([eE][sS])?$ ]]
 }
 
 gen_random_str() {
   local len="${1:-20}"
   openssl rand -base64 "$((len * 2))" 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c "$len"
+}
+
+is_ip_addr() {
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$1" == *:* ]]
 }
 
 detect_public_ipv4() {
@@ -215,14 +248,9 @@ detect_public_ipv4() {
   echo "$ip"
 }
 
-detect_ipv6_available() {
-  local ip6=""
-  ip6="$(curl -6 -fsSL --max-time 3 "https://api6.ipify.org" 2>/dev/null | tr -d '[:space:]' || true)"
-  if [[ -n "$ip6" && "$ip6" == *:* ]]; then
-    echo "true"
-  else
-    echo "false"
-  fi
+# 真实出站测试：能否通过 IPv6 访问外网网站
+ipv6_outbound_ok() {
+  curl -6 -fsS -o /dev/null --max-time 5 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null
 }
 
 is_port_in_use() {
@@ -242,24 +270,18 @@ is_port_in_use() {
   [[ -n "$out" ]]
 }
 
-is_port_listening_tt() {
+is_port_listening() {
   local port="$1"
-  local proto="$2" # tcp | udp
-  local out=""
+  local proto="$2"
+  local flag="-tln"
+  [[ "$proto" == "udp" ]] && flag="-uln"
   if command -v ss >/dev/null 2>&1; then
-    if [[ "$proto" == "tcp" ]]; then
-      out="$(ss -tlnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print}')"
-    else
-      out="$(ss -ulnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print}')"
-    fi
+    ss "$flag" 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {found=1} END {exit !found}'
   elif command -v netstat >/dev/null 2>&1; then
-    if [[ "$proto" == "tcp" ]]; then
-      out="$(netstat -tlnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print}')"
-    else
-      out="$(netstat -ulnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print}')"
-    fi
+    netstat "$flag" 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {found=1} END {exit !found}'
+  else
+    return 1
   fi
-  [[ -n "$out" ]]
 }
 
 pick_random_port() {
@@ -326,6 +348,25 @@ get_cert_validity_days() {
   fi
 }
 
+# 字节/秒 -> "x.xx MB/s (y Mbps)"
+fmt_speed() {
+  awk -v b="${1:-0}" 'BEGIN { printf "%.2f MB/s (%.0f Mbps)", b/1048576, b*8/1000000 }'
+}
+
+# 1 秒采样 CPU steal 百分比，虚拟机被宿主机抢占 CPU 时该值升高
+cpu_steal_percent() {
+  [[ -r /proc/stat ]] || { echo 0; return 0; }
+  local a b
+  a="$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $9}' /proc/stat)"
+  sleep 1
+  b="$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $9}' /proc/stat)"
+  awk -v a="$a" -v b="$b" 'BEGIN {
+    split(a, x, " "); split(b, y, " ");
+    t = y[1] - x[1]; s = y[2] - x[2];
+    if (t <= 0) { print 0 } else { printf "%.1f", s * 100 / t }
+  }'
+}
+
 # ------------------------------- 元数据与凭据 ---------------------------------
 save_meta() {
   mkdir -p "$INSTALL_DIR"
@@ -344,6 +385,8 @@ CERT_FINGERPRINT="${CERT_FINGERPRINT}"
 IPV6_AVAILABLE="${IPV6_AVAILABLE}"
 ENABLE_SUB="${ENABLE_SUB}"
 SUB_PATH="${SUB_PATH}"
+SPEEDTEST_ENABLE="${SPEEDTEST_ENABLE}"
+SPEEDTEST_PATH="${SPEEDTEST_PATH}"
 TT_VERSION="${TT_VERSION}"
 EOF
   chmod 600 "$META_ENV"
@@ -359,6 +402,9 @@ load_meta() {
   ENABLE_SUB="${ENABLE_SUB:-false}"
   SUB_PATH="${SUB_PATH:-/subscription}"
   AUTH_CODE="${AUTH_CODE:-404}"
+  SPEEDTEST_ENABLE="${SPEEDTEST_ENABLE:-true}"
+  SPEEDTEST_PATH="${SPEEDTEST_PATH:-}"
+  TT_VERSION="${TT_VERSION:-}"
   if [[ -z "${PROTO_MODE:-}" ]]; then
     if [[ "$ENABLE_H2" == "true" && "$ENABLE_H3" == "true" ]]; then
       PROTO_MODE="dual"
@@ -390,6 +436,10 @@ list_credentials() {
   ' "$CREDS_TOML"
 }
 
+first_credential() {
+  list_credentials | head -n 1
+}
+
 write_credentials_from_pairs() {
   local tmp_file
   tmp_file="$(mktemp)"
@@ -416,6 +466,15 @@ resolve_proto_flags() {
   esac
 }
 
+proto_label() {
+  case "$PROTO_MODE" in
+    dual) echo "H2 + H3 双协议" ;;
+    h2)   echo "仅 H2 (TCP)" ;;
+    h3)   echo "仅 H3 (QUIC)" ;;
+    *)    echo "$PROTO_MODE" ;;
+  esac
+}
+
 # ------------------------------- 核心安装与脚本同步 ---------------------------
 fetch_latest_tt_version() {
   if [[ -n "$ARG_VERSION" ]]; then
@@ -435,7 +494,7 @@ fetch_latest_tt_version() {
   fi
 
   if [[ -z "$tag" || "$tag" == "latest" ]]; then
-    warn "获取最新版失败，回退至 ${FALLBACK_TT_VERSION}"
+    warn "获取最新版本失败，使用内置稳定版 ${FALLBACK_TT_VERSION}" >&2
     tag="$FALLBACK_TT_VERSION"
   fi
   echo "$tag"
@@ -448,9 +507,9 @@ install_tt_binary() {
   local tmp_dir found_bin
 
   tmp_dir="$(make_tmp_dir)"
-  info "下载 ${pkg_name}"
+  info "下载官方核心 ${pkg_name}"
   if ! curl -fL --progress-bar --max-time 180 "$url" -o "${tmp_dir}/${pkg_name}"; then
-    fail_or_return "下载失败: $url" || return 1
+    fail_or_return "下载失败，请检查 VPS 能否访问 GitHub: $url" || return 1
   fi
 
   tar -xzf "${tmp_dir}/${pkg_name}" -C "$tmp_dir"
@@ -458,14 +517,12 @@ install_tt_binary() {
   [[ -n "$found_bin" ]] || { fail_or_return "压缩包异常: 缺少 trusttunnel_endpoint"; return 1; }
 
   mkdir -p "$INSTALL_DIR" "$CERTS_DIR"
-  systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null && systemctl stop "$SERVICE_NAME" || true
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    systemctl stop "$SERVICE_NAME" || true
+  fi
   install -m 755 "$found_bin" "$BIN_PATH"
 
-  local tpl
-  tpl="$(find "$tmp_dir" -type f -name "trusttunnel.service.template" | head -n 1 || true)"
-  [[ -n "$tpl" ]] && cp -f "$tpl" "${INSTALL_DIR}/trusttunnel.service.template"
-
-  success "已安装核心 $("$BIN_PATH" --version 2>/dev/null || echo "$version")"
+  success "核心已安装: $("$BIN_PATH" --version 2>/dev/null || echo "$version")"
 }
 
 install_self_shortcut() {
@@ -502,7 +559,7 @@ issue_self_signed_cert() {
 
   local san_list="DNS:${sni}"
   if [[ -n "$pub_ip" ]]; then
-    if [[ "$pub_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$pub_ip" == *:* ]]; then
+    if is_ip_addr "$pub_ip"; then
       san_list="${san_list},IP:${pub_ip}"
     elif [[ "$pub_ip" != "$sni" ]]; then
       san_list="${san_list},DNS:${pub_ip}"
@@ -526,7 +583,8 @@ extendedKeyUsage = serverAuth
 subjectAltName = ${san_list}
 EOF
 
-  info "生成 390 天 ECDSA 自签证书: ${sni}"
+  info "生成自签证书: ${sni}，ECDSA P-256，有效期 390 天"
+  # named_curve 参数编码，避免 rustls 报 KeyMismatch
   if ! openssl ecparam -name prime256v1 -param_enc named_curve -genkey -noout -out "$CERT_KEY" 2>/dev/null; then
     openssl genrsa -out "$CERT_KEY" 2048 2>/dev/null
   fi
@@ -536,12 +594,12 @@ EOF
   chmod 600 "$CERT_KEY"
   chmod 644 "$CERT_CHAIN"
   CERT_FINGERPRINT="$(get_cert_sha256 "$CERT_CHAIN")"
-  success "证书已生成，指纹: ${CERT_FINGERPRINT}"
+  success "证书已生成，SHA-256 指纹: ${CERT_FINGERPRINT}"
 }
 
 install_certbot_if_needed() {
   command -v certbot >/dev/null 2>&1 && return 0
-  info "安装 certbot"
+  info "安装 certbot，用于申请和续签 Let's Encrypt 证书"
   detect_pkg_mgr
   case "$PKG_MGR" in
     apt)    pkg_install certbot ;;
@@ -564,9 +622,9 @@ fi
 EOF
   chmod 755 "$CERTBOT_HOOK"
 
-  if systemctl list-unit-files 2>/dev/null | grep -q "^certbot\.timer"; then
+  if systemctl list-unit-files 2>/dev/null | grep "^certbot\.timer" >/dev/null; then
     systemctl enable --now certbot.timer >/dev/null 2>&1 || true
-  elif systemctl list-unit-files 2>/dev/null | grep -q "^certbot-renew\.timer"; then
+  elif systemctl list-unit-files 2>/dev/null | grep "^certbot-renew\.timer" >/dev/null; then
     systemctl enable --now certbot-renew.timer >/dev/null 2>&1 || true
   elif command -v crontab >/dev/null 2>&1; then
     (crontab -l 2>/dev/null | grep -v "certbot renew" ; echo "17 3 * * * certbot renew --quiet") | crontab - || true
@@ -580,7 +638,7 @@ issue_letsencrypt_cert() {
   install_certbot_if_needed || return 1
 
   if is_port_in_use 80 tcp; then
-    warn "TCP 80 已被占用，HTTP-01 验证可能失败"
+    warn "TCP 80 已被其他程序占用，证书验证可能失败"
     if ! prompt_confirm "仍继续申请" "n"; then
       return 1
     fi
@@ -597,7 +655,7 @@ issue_letsencrypt_cert() {
 
   info "申请 Let's Encrypt 证书: ${domain}"
   if ! certbot "${cb_args[@]}"; then
-    fail_or_return "证书申请失败，请检查域名解析与 TCP 80 放行" || return 1
+    fail_or_return "申请失败。请确认域名已解析到本机，且云安全组放行 TCP 80" || return 1
   fi
 
   CERT_CHAIN="/etc/letsencrypt/live/${domain}/fullchain.pem"
@@ -606,13 +664,33 @@ issue_letsencrypt_cert() {
 
   setup_certbot_renewal_hook
   CERT_FINGERPRINT="$(get_cert_sha256 "$CERT_CHAIN")"
-  success "证书签发成功，已开启自动续签"
+  success "证书签发成功，已开启自动续签并在续签后自动重载服务"
 }
 
 # ------------------------------- 内核网络调优 ---------------------------------
+# TrustTunnel 的 UDP socket 不主动设置缓冲区，直接继承 net.core.*mem_default。
+# Linux 默认仅 208KB，高并发时 QUIC 发包遇 EAGAIN 会被丢弃并压缩拥塞窗口。
+# 因此必须在服务启动前写入大缓冲区，并让 systemd 在 sysctl 之后启动服务。
+default_iface() {
+  ip -o -4 route show to default 2>/dev/null | awk '{print $5; exit}'
+}
+
+ensure_fq_qdisc() {
+  command -v tc >/dev/null 2>&1 || return 0
+  local iface
+  iface="$(default_iface)"
+  [[ -n "$iface" ]] || return 0
+  tc qdisc show dev "$iface" 2>/dev/null | grep -w "fq" >/dev/null && return 0
+  # 删除根队列后内核会按 default_qdisc=fq 重建
+  tc qdisc del dev "$iface" root >/dev/null 2>&1 || true
+  if ! tc qdisc show dev "$iface" 2>/dev/null | grep -w "fq" >/dev/null; then
+    tc qdisc replace dev "$iface" root fq >/dev/null 2>&1 || true
+  fi
+}
+
 apply_network_tuning() {
   local restart_if_running="${1:-false}"
-  info "应用内核调优: BBR + fq + 8MB/32MB 缓冲"
+  info "应用内核调优: BBR 拥塞控制 + fq 队列 + 大收发缓冲区"
   modprobe tcp_bbr >/dev/null 2>&1 || true
   modprobe sch_fq >/dev/null 2>&1 || true
 
@@ -632,8 +710,7 @@ net.ipv4.tcp_rmem = 4096 262144 33554432
 net.ipv4.tcp_wmem = 4096 262144 33554432
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_window_scaling = 1
 EOF
 
@@ -648,19 +725,21 @@ EOF
       failed=$((failed + 1))
     fi
   done < "$SYSCTL_FILE"
+  ensure_fq_qdisc
 
   local cc wmem_def
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
   wmem_def="$(sysctl -n net.core.wmem_default 2>/dev/null || echo 0)"
   if [[ "$failed" -gt 0 ]]; then
-    warn "内核调优生效 ${applied} 项、跳过 ${failed} 项 | cc=${cc} wmem=$((wmem_def / 1024))KB"
+    warn "内核调优: 生效 ${applied} 项，${failed} 项不可写，常见于 OpenVZ/LXC 容器"
+    tip "当前拥塞控制 ${cc}，UDP 默认缓冲 $((wmem_def / 1024))KB"
   else
-    success "内核调优完成 | cc=${cc} wmem=$((wmem_def / 1048576))MB"
+    success "内核调优完成: 拥塞控制 ${cc}，UDP 默认缓冲 $((wmem_def / 1048576))MB"
   fi
 
   if [[ "$restart_if_running" == "true" ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
     if systemctl restart "$SERVICE_NAME"; then
-      success "服务已重启，新缓冲已生效"
+      success "服务已重启，新的 socket 缓冲区已生效"
     else
       err "服务重启失败"
       return 1
@@ -669,19 +748,26 @@ EOF
 }
 
 # ------------------------------- 配置文件生成 ---------------------------------
+# H2 流量控制窗口决定上传速度上限: 单流速度约等于 窗口 / RTT。
+# 旧值 128KB 在 60ms RTT 下上传被限制在约 2MB/s，因此放大到 4MB。
 generate_configs() {
   mkdir -p "$INSTALL_DIR" "$CERTS_DIR"
+  if [[ "$SPEEDTEST_ENABLE" == "true" && -z "$SPEEDTEST_PATH" ]]; then
+    SPEEDTEST_PATH="/$(gen_random_str 16)"
+  fi
 
   {
     cat <<EOF
-# TrustTunnel Endpoint Config (v${SCRIPT_VERSION})
+# TrustTunnel Endpoint Config (generated by tt v${SCRIPT_VERSION})
 listen_address = "0.0.0.0:${PORT}"
+# 服务端解析目标域名后只连接第一个地址，不会回退 IPv4。
+# 仅在 VPS 有稳定 IPv6 出站时设为 true，否则部分网站会卡住直至超时。
 ipv6_available = ${IPV6_AVAILABLE}
 allow_private_network_connections = false
 
 tls_handshake_timeout_secs = 10
 client_listener_timeout_secs = 600
-connection_establishment_timeout_secs = 30
+connection_establishment_timeout_secs = 15
 tcp_connections_timeout_secs = 604800
 udp_connections_timeout_secs = 300
 
@@ -690,9 +776,19 @@ rules_file = "${RULES_TOML}"
 
 auth_failure_status_code = ${AUTH_CODE}
 non_connect_auth_failure_status_code = ${AUTH_CODE}
-
-[listen_protocols]
 EOF
+
+    if [[ "$SPEEDTEST_ENABLE" == "true" ]]; then
+      cat <<EOF
+
+# 内置测速: GET ${SPEEDTEST_PATH}/50mb.bin，路径随机生成，其它路径返回 ${AUTH_CODE}
+speedtest_enable = true
+speedtest_path = "${SPEEDTEST_PATH}"
+EOF
+    fi
+
+    echo ""
+    echo "[listen_protocols]"
 
     if [[ "$ENABLE_H2" == "true" ]]; then
       cat <<'EOF'
@@ -756,10 +852,7 @@ cert_chain_path = "$(toml_escape "$CERT_CHAIN")"
 private_key_path = "$(toml_escape "$CERT_KEY")"
 EOF
 
-  if [[ ! -f "$RULES_TOML" ]]; then
-    echo "# TrustTunnel filtering rules" > "$RULES_TOML"
-  fi
-
+  [[ -f "$RULES_TOML" ]] || echo "# TrustTunnel filtering rules" > "$RULES_TOML"
   chmod 600 "$VPN_TOML" "$HOSTS_TOML"
 }
 
@@ -776,8 +869,8 @@ Type=simple
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=${BIN_PATH} ${VPN_TOML} ${HOSTS_TOML}
 ExecReload=/bin/kill -HUP \$MAINPID
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=2
 LimitNOFILE=1048576
 TasksMax=infinity
 
@@ -788,25 +881,25 @@ EOF
   systemctl daemon-reload
   systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
   if ! systemctl restart "$SERVICE_NAME"; then
-    err "服务启动失败:"
+    err "服务启动失败，最近日志:"
     journalctl -u "$SERVICE_NAME" -n 20 --no-pager >&2 || true
     return 1
   fi
 
   sleep 1.8
   if ! systemctl is-active --quiet "$SERVICE_NAME"; then
-    err "服务启动异常:"
+    err "服务启动后异常退出，最近日志:"
     journalctl -u "$SERVICE_NAME" -n 20 --no-pager >&2 || true
     return 1
   fi
-  success "服务已启动"
+  success "服务已启动，并已设为开机自启"
 }
 
 open_firewall_port() {
   local port="$1"
   local proto="$2"
 
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -i "Status: active" >/dev/null; then
     ufw allow "${port}/${proto}" comment "TrustTunnel" >/dev/null 2>&1 || true
     return 0
   fi
@@ -825,8 +918,10 @@ configure_firewall() {
   [[ "$ENABLE_H2" == "true" ]] && open_firewall_port "$PORT" tcp
   [[ "$ENABLE_H3" == "true" ]] && open_firewall_port "$PORT" udp
   [[ "$CERT_MODE" == "letsencrypt" ]] && open_firewall_port 80 tcp
+  return 0
 }
 
+# 任何参数修改后统一走这里: 重写配置 -> 保存 -> 放行端口 -> 重启
 apply_runtime_changes() {
   generate_configs
   save_meta
@@ -839,108 +934,214 @@ apply_runtime_changes() {
 run_doctor() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
 
-  echo ""
-  echo -e "${BOLD}环境体检${NC}"
-  hr
-  local issues=0
+  title "环境体检  检查服务、端口、握手、证书与内核参数"
+  local issues=0 n=0
 
+  n=$((n + 1))
   if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-    success "1. 服务状态: active"
+    success "${n}. 服务进程: 运行中"
   else
-    err "1. 服务状态: 未运行"
+    err "${n}. 服务进程: 未运行，查看日志: journalctl -u ${SERVICE_NAME} -n 30"
     issues=$((issues + 1))
   fi
 
+  n=$((n + 1))
   if [[ "$ENABLE_H2" == "true" ]]; then
-    if is_port_listening_tt "$PORT" tcp; then
-      success "2. TCP 监听: ${PORT}"
+    if is_port_listening "$PORT" tcp; then
+      success "${n}. TCP ${PORT}: 已监听，H2 节点可用"
     else
-      err "2. TCP 监听: ${PORT} 未监听"
+      err "${n}. TCP ${PORT}: 未监听，H2 节点将无法连接"
       issues=$((issues + 1))
     fi
   else
-    info "2. TCP 监听: 已关闭"
+    info "${n}. TCP 监听: 当前为仅 H3 模式，已跳过"
   fi
 
+  n=$((n + 1))
   if [[ "$ENABLE_H3" == "true" ]]; then
-    if is_port_listening_tt "$PORT" udp; then
-      success "3. UDP 监听: ${PORT}"
+    if is_port_listening "$PORT" udp; then
+      success "${n}. UDP ${PORT}: 已监听，H3 节点可用"
     else
-      err "3. UDP 监听: ${PORT} 未监听"
+      err "${n}. UDP ${PORT}: 未监听，H3 节点将无法连接"
       issues=$((issues + 1))
     fi
   else
-    info "3. UDP 监听: 已关闭"
+    info "${n}. UDP 监听: 当前为仅 H2 模式，已跳过"
   fi
 
+  n=$((n + 1))
   if [[ "$ENABLE_H2" == "true" ]]; then
-    local hs_out="" alpn_val="" cmd_prefix=()
-    command -v timeout >/dev/null 2>&1 && cmd_prefix=(timeout 5)
-    hs_out="$("${cmd_prefix[@]}" openssl s_client -connect "127.0.0.1:${PORT}" -servername "${SNI_HOST}" -alpn h2 </dev/null 2>&1 || true)"
+    local hs_out="" alpn_val=""
+    hs_out="$(with_timeout 6 openssl s_client -connect "127.0.0.1:${PORT}" -servername "${SNI_HOST}" -alpn h2 </dev/null 2>&1 || true)"
     alpn_val="$(echo "$hs_out" | awk -F': ' '/ALPN protocol:/ {print $2; exit}' | tr -d '\r ')"
     if [[ "$alpn_val" == "h2" ]]; then
-      success "4. H2 握手: 通过 (ALPN=h2)"
+      success "${n}. 本机 TLS 握手: 成功，协商协议 h2"
     else
-      err "4. H2 握手: 失败"
+      err "${n}. 本机 TLS 握手: 失败，请检查证书与 SNI 是否匹配"
       issues=$((issues + 1))
     fi
   else
-    info "4. H2 握手: 已跳过"
+    info "${n}. 本机 TLS 握手: 仅 H3 模式，已跳过"
   fi
 
+  n=$((n + 1))
   if [[ -f "$CERT_CHAIN" ]]; then
-    local days
-    days="$(get_cert_validity_days "$CERT_CHAIN" || echo 0)"
-    if [[ "$days" -gt 398 ]]; then
-      warn "5. 证书检查: 有效期 ${days} 天 > 398 天，建议运行性能调优重签"
-      issues=$((issues + 1))
-    else
-      success "5. 证书检查: 合规 (${days} 天，到期 $(get_cert_expiry "$CERT_CHAIN"))"
-    fi
+    success "${n}. 证书: ${CERT_MODE}，到期 $(get_cert_expiry "$CERT_CHAIN")"
   else
-    err "5. 证书检查: 文件不存在"
+    err "${n}. 证书: 文件不存在 ${CERT_CHAIN}"
     issues=$((issues + 1))
   fi
 
-  local cc qdisc wmem_def rmem_def
+  n=$((n + 1))
+  local cc qdisc wmem_def iface cur_q
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
   qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)"
   wmem_def="$(sysctl -n net.core.wmem_default 2>/dev/null || echo 0)"
-  rmem_def="$(sysctl -n net.core.rmem_default 2>/dev/null || echo 0)"
-  if [[ "$cc" == "bbr" && "$wmem_def" -ge 4194304 && "$rmem_def" -ge 4194304 ]]; then
-    success "6. 内核参数: ${cc}/${qdisc}, UDP缓冲 $((wmem_def/1048576))MB"
+  iface="$(default_iface)"
+  cur_q="$(tc qdisc show dev "${iface:-lo}" 2>/dev/null | awk 'NR==1{print $2}' || true)"
+  if [[ "$cc" == "bbr" && "$wmem_def" -ge 4194304 ]]; then
+    success "${n}. 内核参数: ${cc} / ${qdisc}，网卡队列 ${cur_q:-未知}，UDP 缓冲 $((wmem_def / 1048576))MB"
   else
-    warn "6. 内核参数: ${cc}/${qdisc}, wmem=${wmem_def}B，建议运行性能调优"
+    warn "${n}. 内核参数: ${cc} / ${qdisc}，UDP 缓冲 $((wmem_def / 1024))KB，未达推荐值"
+    tip "执行 tt tune 可修复；容器类 VPS 可能不允许修改"
     issues=$((issues + 1))
+  fi
+
+  n=$((n + 1))
+  local steal
+  steal="$(cpu_steal_percent)"
+  if awk -v s="$steal" 'BEGIN{exit !(s < 10)}'; then
+    success "${n}. CPU 抢占: ${steal}%，正常"
+  else
+    warn "${n}. CPU 抢占: ${steal}%，宿主机超售或突发性能积分耗尽，会直接拖慢加密转发"
+    issues=$((issues + 1))
+  fi
+
+  n=$((n + 1))
+  if [[ "$IPV6_AVAILABLE" == "true" ]]; then
+    if ipv6_outbound_ok; then
+      success "${n}. IPv6 出站: 已开启且可用"
+    else
+      warn "${n}. IPv6 出站: 已开启但不可用，会导致部分网站卡顿，建议在修改配置中关闭"
+      issues=$((issues + 1))
+    fi
+  else
+    success "${n}. IPv6 出站: 已关闭，目标网站统一走 IPv4"
   fi
 
   hr
   if [[ "$issues" -eq 0 ]]; then
-    success "体检通过"
+    success "体检全部通过。若客户端仍慢，请执行 tt speedtest 定位线路问题"
   else
-    warn "发现 ${issues} 项异常，可执行 tt tune 修复"
+    warn "发现 ${issues} 项异常，多数可通过 tt tune 修复"
+  fi
+}
+
+# ------------------------------- 测速诊断 -------------------------------------
+curl_supports_https_proxy() {
+  local help_text
+  help_text="$(curl --help all 2>/dev/null || curl --help 2>/dev/null || true)"
+  [[ "$help_text" == *"--proxy-insecure"* ]]
+}
+
+speedtest_client_cmd() {
+  local size="${1:-50}"
+  [[ "$SPEEDTEST_ENABLE" == "true" && -n "$SPEEDTEST_PATH" ]] || return 1
+  if [[ "$CERT_MODE" == "self-signed" ]]; then
+    echo "curl -s -k --resolve ${SNI_HOST}:${PORT}:${CONNECT_HOST} -o /dev/null -w '%{speed_download}' https://${SNI_HOST}:${PORT}${SPEEDTEST_PATH}/${size}mb.bin | awk '{printf \"%.2f MB/s\\n\", \$1/1048576}'"
+  else
+    echo "curl -s -o /dev/null -w '%{speed_download}' https://${SNI_HOST}:${PORT}${SPEEDTEST_PATH}/${size}mb.bin | awk '{printf \"%.2f MB/s\\n\", \$1/1048576}'"
+  fi
+}
+
+run_speedtest() {
+  load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
+
+  title "测速诊断  分三段测量，判断慢在 VPS、服务端还是线路"
+  tip "测试会下载约 50MB 数据，耗时约 30 秒"
+
+  local steal direct_bps="0" tunnel_bps="0"
+  steal="$(cpu_steal_percent)"
+  echo -e "1. CPU 抢占率: ${BOLD}${steal}%${NC}  ${DIM}高于 10% 说明 VPS 算力被宿主机限制${NC}"
+
+  direct_bps="$(curl -4 -s -o /dev/null --max-time 20 -w '%{speed_download}' "$SPEED_TEST_URL" 2>/dev/null || echo 0)"
+  echo -e "2. VPS 直连下载: ${BOLD}$(fmt_speed "$direct_bps")${NC}  ${DIM}VPS 自身出口带宽${NC}"
+
+  if [[ "$ENABLE_H2" == "true" ]] && curl_supports_https_proxy; then
+    local u="" p=""
+    IFS=$'\t' read -r u p < <(first_credential) || true
+    tunnel_bps="$(curl -s -o /dev/null --max-time 20 -w '%{speed_download}' \
+      -x "https://${SNI_HOST}:${PORT}" --proxy-insecure --proxy-user "${u}:${p}" \
+      --resolve "${SNI_HOST}:${PORT}:127.0.0.1" "$SPEED_TEST_URL" 2>/dev/null || echo 0)"
+    echo -e "3. 经本机隧道下载: ${BOLD}$(fmt_speed "$tunnel_bps")${NC}  ${DIM}含 TLS 加密与转发开销${NC}"
+  else
+    echo -e "3. 经本机隧道下载: ${DIM}已跳过，需开启 H2 且 curl 支持 HTTPS 代理${NC}"
+  fi
+
+  hr
+  echo -e "${BOLD}结论${NC}"
+  local direct_mb tunnel_mb
+  direct_mb="$(awk -v b="$direct_bps" 'BEGIN{printf "%.2f", b/1048576}')"
+  tunnel_mb="$(awk -v b="$tunnel_bps" 'BEGIN{printf "%.2f", b/1048576}')"
+  if awk -v d="$direct_mb" 'BEGIN{exit !(d < 2)}'; then
+    warn "VPS 出口带宽偏低，问题在 VPS 本身，协议优化无法突破"
+  elif [[ "$ENABLE_H2" == "true" ]] && awk -v t="$tunnel_mb" -v d="$direct_mb" 'BEGIN{exit !(t > 0 && t < d * 0.5 && t < 12)}'; then
+    warn "隧道速度低于 100Mbps 且不足直连一半，服务端 CPU 可能是瓶颈，可升级 VPS 规格"
+  else
+    success "服务端转发正常。若 Surge 仍慢，瓶颈在你本地到 VPS 的线路"
+  fi
+
+  local cmd=""
+  cmd="$(speedtest_client_cmd 50 || true)"
+  if [[ -n "$cmd" ]]; then
+    echo ""
+    echo -e "${BOLD}在电脑终端执行以下命令，测量本地到 VPS 的原始线路速度:${NC}"
+    echo "$cmd"
+    tip "执行前需确保该连接不经过 Surge，生成的 Surge 配置已包含直连规则"
+    tip "若此速度与 Surge 节点速度接近，说明协议没有额外损耗，慢在线路"
+    tip "线路慢的常见原因: 晚高峰国际出口拥堵、运营商 UDP 限速、IP 被限速"
   fi
 }
 
 # ------------------------------- 节点配置导出 ---------------------------------
+surge_tls_opts() {
+  if [[ "$CERT_MODE" == "self-signed" ]]; then
+    local fp="${CERT_FINGERPRINT:-$(get_cert_sha256 "$CERT_CHAIN" || true)}"
+    echo ", sni=${SNI_HOST}, server-cert-fingerprint-sha256=${fp}"
+  elif [[ "$CONNECT_HOST" != "$SNI_HOST" ]]; then
+    echo ", sni=${SNI_HOST}"
+  fi
+}
+
+surge_server_addr() {
+  local addr="$CONNECT_HOST"
+  [[ "$addr" == *:* && "$addr" != \[*\] ]] && addr="[${addr}]"
+  echo "$addr"
+}
+
+surge_direct_rule() {
+  if is_ip_addr "$CONNECT_HOST"; then
+    if [[ "$CONNECT_HOST" == *:* ]]; then
+      echo "IP-CIDR6,${CONNECT_HOST}/128,DIRECT,no-resolve"
+    else
+      echo "IP-CIDR,${CONNECT_HOST}/32,DIRECT,no-resolve"
+    fi
+  else
+    echo "DOMAIN,${CONNECT_HOST},DIRECT"
+  fi
+}
+
 build_surge_proxy_lines() {
   local user="$1"
   local pass="$2"
   local suffix="${3:-}"
   local prefix="TrustTunnel${suffix}"
-  local addr="$CONNECT_HOST"
-  [[ "$addr" == *:* && "$addr" != \[*\] ]] && addr="[${addr}]"
-
-  local tls_opts=""
-  if [[ "$CERT_MODE" == "self-signed" ]]; then
-    local fp="${CERT_FINGERPRINT:-$(get_cert_sha256 "$CERT_CHAIN" || true)}"
-    tls_opts=", sni=${SNI_HOST}, server-cert-fingerprint-sha256=${fp}"
-  else
-    [[ "$CONNECT_HOST" != "$SNI_HOST" ]] && tls_opts=", sni=${SNI_HOST}"
-  fi
+  local addr tls_opts
+  addr="$(surge_server_addr)"
+  tls_opts="$(surge_tls_opts)"
 
   if [[ "$ENABLE_H2" == "true" ]]; then
-    echo "${prefix}-H2 = trust-tunnel, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}, tfo=true"
+    echo "${prefix}-H2 = trust-tunnel, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}"
   fi
   if [[ "$ENABLE_H3" == "true" ]]; then
     echo "${prefix}-H3 = trust-tunnel, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}, h3=true"
@@ -983,32 +1184,18 @@ EOF
 
 generate_full_surge_conf_file() {
   local first_user="" first_pass=""
-  IFS=$'\t' read -r first_user first_pass < <(list_credentials | head -n 1)
+  IFS=$'\t' read -r first_user first_pass < <(first_credential) || true
   [[ -z "$first_user" ]] && return 0
 
-  local addr="$CONNECT_HOST"
-  [[ "$addr" == *:* && "$addr" != \[*\] ]] && addr="[${addr}]"
-  local tls_opts=""
-  if [[ "$CERT_MODE" == "self-signed" ]]; then
-    local fp="${CERT_FINGERPRINT:-$(get_cert_sha256 "$CERT_CHAIN" || true)}"
-    tls_opts=", sni=${SNI_HOST}, server-cert-fingerprint-sha256=${fp}"
-  else
-    [[ "$CONNECT_HOST" != "$SNI_HOST" ]] && tls_opts=", sni=${SNI_HOST}"
-  fi
-
-  local proxy_block="" group_nodes=""
-  if [[ "$ENABLE_H2" == "true" ]]; then
-    proxy_block="TrustTunnel-H2 = trust-tunnel, ${addr}, ${PORT}, username=${first_user}, password=${first_pass}${tls_opts}, tfo=true"
-    group_nodes="TrustTunnel-H2"
-  fi
-  if [[ "$ENABLE_H3" == "true" ]]; then
-    local h3_line="TrustTunnel-H3 = trust-tunnel, ${addr}, ${PORT}, username=${first_user}, password=${first_pass}${tls_opts}, h3=true"
-    proxy_block="${proxy_block:+${proxy_block}$'\n'}${h3_line}"
-    group_nodes="${group_nodes:+${group_nodes}, }TrustTunnel-H3"
-  fi
+  local proxy_block group_nodes=""
+  proxy_block="$(build_surge_proxy_lines "$first_user" "$first_pass" "")"
+  [[ "$ENABLE_H2" == "true" ]] && group_nodes="TrustTunnel-H2"
+  [[ "$ENABLE_H3" == "true" ]] && group_nodes="${group_nodes:+${group_nodes}, }TrustTunnel-H3"
 
   cat > "$SURGE_CONF_OUT" <<EOF
-# TrustTunnel Surge Config (v${SCRIPT_VERSION})
+# TrustTunnel Surge 配置 (tt v${SCRIPT_VERSION})
+# Proxy 组默认使用列表第一个节点；H2 走 TCP，通常比 H3 更稳定
+
 [General]
 loglevel = notify
 bypass-system = true
@@ -1029,13 +1216,14 @@ udp-policy-not-supported-behaviour = DIRECT
 ${proxy_block}
 
 [Proxy Group]
-Proxy = select, ${group_nodes}, Auto, DIRECT
-Auto = url-test, ${group_nodes}, url=http://cp.cloudflare.com/generate_204, interval=600, tolerance=50
+Proxy = select, ${group_nodes}, DIRECT
 AI = select, Proxy, ${group_nodes}, DIRECT
 Apple = select, DIRECT, Proxy
 Final = select, Proxy, DIRECT
 
 [Rule]
+# 服务器地址必须直连，避免流量绕回自身，也便于测速
+$(surge_direct_rule)
 IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
 IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
 IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
@@ -1080,15 +1268,16 @@ print_surge_summary() {
 
   local ports_tip=""
   [[ "$ENABLE_H2" == "true" ]] && ports_tip="TCP ${PORT}"
-  [[ "$ENABLE_H3" == "true" ]] && ports_tip="${ports_tip:+${ports_tip}, }UDP ${PORT}"
+  [[ "$ENABLE_H3" == "true" ]] && ports_tip="${ports_tip:+${ports_tip} 与 }UDP ${PORT}"
+  [[ "$CERT_MODE" == "letsencrypt" ]] && ports_tip="${ports_tip}，以及 TCP 80 用于续签"
+
+  title "节点信息"
+  echo "地址: ${CONNECT_HOST}:${PORT}    SNI: ${SNI_HOST}"
+  echo "证书: ${CERT_MODE}    协议: $(proto_label)"
 
   echo ""
-  hr
-  echo -e "${BOLD}节点信息${NC}  ${CYAN}${CONNECT_HOST}:${PORT}${NC} | SNI: ${SNI_HOST} | ${CERT_MODE} | ${PROTO_MODE}"
-  hr
-  echo -e "${YELLOW}[Surge]${NC}"
+  echo -e "${YELLOW}${BOLD}[Surge]${NC} 将以下行粘贴到配置的 [Proxy] 段落"
   echo "[Proxy]"
-
   local count=0 first_u="" first_p=""
   while IFS=$'\t' read -r u p; do
     [[ -z "$u" ]] && continue
@@ -1101,8 +1290,13 @@ print_surge_summary() {
     [[ "$count" -gt 1 || -n "$filter_user" ]] && suffix="-${u}"
     build_surge_proxy_lines "$u" "$p" "$suffix"
   done < <(list_credentials)
-
-  echo -e "${DIM}完整配置: ${SURGE_CONF_OUT}${NC}"
+  echo ""
+  echo "同时在 [Rule] 段落最前面加入下面这行，让服务器地址直连:"
+  surge_direct_rule
+  tip "完整配置文件: ${SURGE_CONF_OUT}，可直接导入 Surge"
+  if [[ "$PROTO_MODE" == "dual" ]]; then
+    tip "建议日常使用 H2；国内运营商常对 UDP 限速，H3 可能明显更慢"
+  fi
 
   if [[ -n "$first_u" ]]; then
     local raw_dl="" dl="" qr_url=""
@@ -1111,29 +1305,33 @@ print_surge_summary() {
     qr_url="$(echo "$raw_dl" | grep -oE 'https://trusttunnel\.org/qr\.html#tt=[^[:space:]]+' | head -n 1 || true)"
 
     echo ""
-    echo -e "${YELLOW}[Shadowrocket / 官方客户端]${NC}"
+    echo -e "${YELLOW}${BOLD}[Shadowrocket / TrustTunnel 官方 App]${NC}"
     if [[ -n "$dl" ]]; then
-      echo "tt:// 链接:"
+      echo "复制下方 tt:// 链接，在客户端中从剪贴板导入:"
       echo "$dl"
       if [[ "${#dl}" -le 240 ]] && command -v qrencode >/dev/null 2>&1; then
         qrencode -t ANSIUTF8 "$dl" || true
       elif [[ -n "$qr_url" ]]; then
-        echo "网页二维码: ${qr_url}"
+        tip "链接较长不适合终端二维码，可在浏览器打开下方地址扫码:"
+        echo "$qr_url"
       fi
     fi
-    echo "YAML:"
+
+    echo ""
+    echo -e "${YELLOW}${BOLD}[Clash Meta / Mihomo / Stash]${NC} YAML 节点"
     echo "proxies:"
     build_clash_yaml_lines "$first_u" "$first_p"
   fi
 
   if [[ "${ENABLE_SUB:-false}" == "true" && -n "$first_u" ]]; then
     echo ""
-    echo -e "${YELLOW}[官方订阅]${NC}"
+    echo -e "${YELLOW}${BOLD}[官方订阅地址]${NC}"
     echo "https://${first_u}:${first_p}@${SNI_HOST}$([[ "$PORT" != "443" ]] && echo ":${PORT}")${SUB_PATH}"
   fi
 
   hr
-  echo -e "云安全组需放行: ${BOLD}${ports_tip}${NC}$([[ "$CERT_MODE" == "letsencrypt" ]] && echo ", TCP 80") | 管理命令: ${GREEN}tt${NC}"
+  echo -e "云服务商安全组需放行: ${BOLD}${ports_tip}${NC}"
+  echo -e "管理面板: ${GREEN}tt${NC}    速度慢时: ${GREEN}tt speedtest${NC}"
 }
 
 # ------------------------------- 修改运行配置 ---------------------------------
@@ -1141,41 +1339,48 @@ edit_config_menu() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
 
   while true; do
-    echo ""
-    echo -e "${BOLD}修改运行配置${NC}"
-    hr
-    echo " 1) 监听端口       : ${PORT}"
-    echo " 2) 传输协议       : ${PROTO_MODE} (H2=${ENABLE_H2}, H3=${ENABLE_H3})"
-    echo " 3) 连接地址       : ${CONNECT_HOST}"
-    echo " 4) TLS SNI        : ${SNI_HOST}"
-    echo " 5) 认证失败码     : ${AUTH_CODE}"
-    echo " 6) IPv6 转发      : ${IPV6_AVAILABLE}"
-    echo " 7) 官方订阅端点   : ${ENABLE_SUB} (${SUB_PATH})"
-    echo " 8) 查看 vpn.toml / hosts.toml"
+    title "修改配置  修改后自动重写配置并重启服务"
+    echo " 1) 监听端口     ${PORT}"
+    tip "   443 最像普通网站；被占用或被限速时可换端口"
+    echo " 2) 传输协议     $(proto_label)"
+    tip "   H2 走 TCP 更稳定；H3 走 UDP，国内常被限速"
+    echo " 3) 连接地址     ${CONNECT_HOST}"
+    tip "   客户端连接用的 IP 或域名，更换 IP 后需修改"
+    echo " 4) TLS SNI      ${SNI_HOST}"
+    tip "   握手时声明的域名；自签模式修改后会重签证书"
+    echo " 5) 认证失败码   ${AUTH_CODE}"
+    tip "   404 让探测者以为是普通网站；407 是标准代理返回码"
+    echo " 6) IPv6 出站    ${IPV6_AVAILABLE}"
+    tip "   仅在 VPS 有稳定 IPv6 时开启，否则部分网站会卡顿"
+    echo " 7) 内置测速     ${SPEEDTEST_ENABLE}"
+    tip "   供 tt speedtest 测量线路，路径随机，不影响隐蔽性"
+    echo " 8) 官方订阅     ${ENABLE_SUB}"
+    tip "   供 TrustTunnel 官方 App 自动拉取配置，Surge 不需要"
+    echo " 9) 查看当前配置文件"
     echo " 0) 返回"
     hr
     local ch=""
-    prompt_read "选择修改项" "0" ch
+    prompt_read "选择要修改的项目" "0" ch
     case "$ch" in
       1)
         local np=""
-        prompt_read "新端口或 random" "$PORT" np
-        if [[ "$np" == "random" ]]; then
-          np="$(pick_random_port)"
-        fi
+        prompt_read "新端口，填 random 随机选择" "$PORT" np
+        [[ "$np" == "random" ]] && np="$(pick_random_port)"
         if ! validate_port "$np"; then
-          warn "端口无效"
+          warn "端口无效，范围 1-65535"
           continue
         fi
         if [[ "$np" != "$PORT" ]] && is_port_in_use "$np" all; then
-          warn "端口 ${np} 已被占用"
+          warn "端口 ${np} 已被其他程序占用"
           continue
         fi
         PORT="$np"
-        apply_runtime_changes && success "端口已改为 ${PORT}" && print_surge_summary
+        apply_runtime_changes && success "端口已改为 ${PORT}，记得在云安全组放行" && print_surge_summary
         ;;
       2)
-        echo "  1) dual (H2+H3)  2) h2  3) h3"
+        echo "  1) H2 + H3 双协议，客户端可自由切换"
+        echo "  2) 仅 H2，走 TCP，最稳定"
+        echo "  3) 仅 H3，走 QUIC/UDP"
         local pc=""
         prompt_read "选择协议" "1" pc
         case "$pc" in
@@ -1184,7 +1389,7 @@ edit_config_menu() {
           3|h3)   resolve_proto_flags "h3" ;;
           *) warn "无效选项"; continue ;;
         esac
-        apply_runtime_changes && success "协议已改为 ${PROTO_MODE}" && print_surge_summary
+        apply_runtime_changes && success "协议已改为 $(proto_label)" && print_surge_summary
         ;;
       3)
         local nh=""
@@ -1201,7 +1406,7 @@ edit_config_menu() {
           SNI_HOST="$ns"
           issue_self_signed_cert "$SNI_HOST" "$CONNECT_HOST"
         elif [[ "$CERT_MODE" == "letsencrypt" ]]; then
-          if prompt_confirm "为 ${ns} 申请新 Let's Encrypt 证书" "y"; then
+          if prompt_confirm "需为 ${ns} 重新申请 Let's Encrypt 证书，继续" "y"; then
             issue_letsencrypt_cert "$ns" "" || continue
             SNI_HOST="$ns"
             CONNECT_HOST="$ns"
@@ -1211,30 +1416,44 @@ edit_config_menu() {
         else
           SNI_HOST="$ns"
         fi
-        apply_runtime_changes && success "SNI 已改为 ${SNI_HOST}" && print_surge_summary
+        apply_runtime_changes && success "SNI 已改为 ${SNI_HOST}，客户端需同步更新" && print_surge_summary
         ;;
       5)
         local ac=""
-        prompt_read "认证失败状态码 (404/407/403/405)" "$AUTH_CODE" ac
+        prompt_read "认证失败状态码 404/407/403/405" "$AUTH_CODE" ac
         case "$ac" in
           404|407|403|405)
             AUTH_CODE="$ac"
             apply_runtime_changes && success "认证失败码已改为 ${AUTH_CODE}"
             ;;
-          *) warn "仅支持 404/407/403/405" ;;
+          *) warn "仅支持 404、407、403、405" ;;
         esac
         ;;
       6)
         if [[ "$IPV6_AVAILABLE" == "true" ]]; then
           IPV6_AVAILABLE="false"
         else
-          IPV6_AVAILABLE="true"
+          info "测试 VPS 的 IPv6 出站连通性..."
+          if ipv6_outbound_ok; then
+            IPV6_AVAILABLE="true"
+          else
+            warn "IPv6 出站不可用，保持关闭"
+            continue
+          fi
         fi
-        apply_runtime_changes && success "IPv6 转发已设为 ${IPV6_AVAILABLE}"
+        apply_runtime_changes && success "IPv6 出站已设为 ${IPV6_AVAILABLE}"
         ;;
       7)
+        if [[ "$SPEEDTEST_ENABLE" == "true" ]]; then
+          SPEEDTEST_ENABLE="false"
+        else
+          SPEEDTEST_ENABLE="true"
+        fi
+        apply_runtime_changes && success "内置测速已设为 ${SPEEDTEST_ENABLE}"
+        ;;
+      8)
         if [[ "$CERT_MODE" == "self-signed" ]]; then
-          warn "自签证书模式不支持官方订阅端点"
+          warn "官方订阅要求可信证书，自签模式不支持"
           continue
         fi
         if [[ "$ENABLE_SUB" == "true" ]]; then
@@ -1242,16 +1461,16 @@ edit_config_menu() {
         else
           ENABLE_SUB="true"
           local sp=""
-          prompt_read "订阅路径" "$SUB_PATH" sp
+          prompt_read "订阅路径" "/sub-$(gen_random_str 8)" sp
           [[ "$sp" != /* ]] && sp="/${sp}"
           SUB_PATH="$sp"
         fi
-        apply_runtime_changes && success "订阅端点已设为 ${ENABLE_SUB}"
+        apply_runtime_changes && success "官方订阅已设为 ${ENABLE_SUB}"
         ;;
-      8)
-        echo "--- ${VPN_TOML} ---"
+      9)
+        echo "--- ${VPN_TOML}"
         cat "$VPN_TOML" 2>/dev/null || warn "文件不存在"
-        echo "--- ${HOSTS_TOML} ---"
+        echo "--- ${HOSTS_TOML}"
         cat "$HOSTS_TOML" 2>/dev/null || warn "文件不存在"
         ;;
       0) return 0 ;;
@@ -1263,25 +1482,28 @@ edit_config_menu() {
 # ------------------------------- 性能调优升级 ---------------------------------
 run_tune_existing() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
-  info "执行无损性能调优升级"
+  title "性能调优  应用最新内核参数与服务端配置，账号与证书保持不变"
 
-  local cert_reissued=0
   if [[ "$CERT_MODE" == "self-signed" && -f "$CERT_CHAIN" ]]; then
     local days
     days="$(get_cert_validity_days "$CERT_CHAIN" || echo 0)"
     if [[ "$days" -gt 398 ]]; then
-      warn "原证书 ${days} 天超 Apple 398 天上限，自动重签 390 天证书"
+      info "旧版证书有效期 ${days} 天，按 390 天规范重签"
       [[ "$SNI_HOST" == "www.bing.com" ]] && SNI_HOST="$DEFAULT_SELFSIGNED_SNI"
       issue_self_signed_cert "$SNI_HOST" "$CONNECT_HOST"
-      cert_reissued=1
+      warn "证书指纹已变化，请把下方新节点配置更新到客户端"
     fi
+  fi
+
+  if [[ "$IPV6_AVAILABLE" == "true" ]] && ! ipv6_outbound_ok; then
+    warn "IPv6 出站不可用，已自动关闭，避免目标网站连接卡住"
+    IPV6_AVAILABLE="false"
   fi
 
   apply_network_tuning false
   apply_runtime_changes || return 1
   install_self_shortcut
   run_doctor
-  [[ "$cert_reissued" -eq 1 ]] && warn "证书指纹已更新，请同步到客户端"
   print_surge_summary
 }
 
@@ -1299,13 +1521,14 @@ deploy_core() {
     letsencrypt) issue_letsencrypt_cert "$SNI_HOST" "$ARG_EMAIL" || return 1 ;;
     self-signed) issue_self_signed_cert "$SNI_HOST" "$CONNECT_HOST" ;;
     provided)
-      [[ -f "$CERT_CHAIN" && -f "$CERT_KEY" ]] || { fail_or_return "证书或私钥不存在"; return 1; }
+      [[ -f "$CERT_CHAIN" && -f "$CERT_KEY" ]] || { fail_or_return "证书或私钥文件不存在"; return 1; }
       openssl x509 -in "$CERT_CHAIN" -noout >/dev/null 2>&1 || { fail_or_return "证书格式无效"; return 1; }
       CERT_FINGERPRINT="$(get_cert_sha256 "$CERT_CHAIN")"
       ;;
     *) fail_or_return "未知证书模式: $CERT_MODE"; return 1 ;;
   esac
 
+  # 内核调优必须先于服务启动，否则 UDP socket 仍使用 208KB 默认缓冲
   [[ "$do_bbr" == "true" ]] && apply_network_tuning false
   printf "%s\t%s\n" "$username" "$password" | write_credentials_from_pairs
   apply_runtime_changes || return 1
@@ -1314,18 +1537,33 @@ deploy_core() {
   print_surge_summary
 }
 
+resolve_ipv6_choice() {
+  case "${ARG_IPV6:-}" in
+    true)
+      if ipv6_outbound_ok; then
+        IPV6_AVAILABLE="true"
+      else
+        warn "IPv6 出站不可用，保持关闭"
+        IPV6_AVAILABLE="false"
+      fi
+      ;;
+    *) IPV6_AVAILABLE="false" ;;
+  esac
+}
+
 run_quick_deploy() {
   local prev_ni="$NON_INTERACTIVE"
   NON_INTERACTIVE=1
+  title "一键部署  全自动安装，结束后直接输出客户端配置"
 
   local pub_ip
   pub_ip="${ARG_IP:-$(detect_public_ipv4)}"
   if [[ -z "$pub_ip" ]]; then
     NON_INTERACTIVE="$prev_ni"
-    fail_or_return "无法探测公网 IP，请用 --ip 指定"
+    fail_or_return "无法探测公网 IP，请用 --ip 参数指定"
     return 1
   fi
-  IPV6_AVAILABLE="$(detect_ipv6_available)"
+  resolve_ipv6_choice
 
   if [[ -n "$ARG_CERT_MODE" && "$ARG_CERT_MODE" != "auto" ]]; then
     CERT_MODE="$ARG_CERT_MODE"
@@ -1339,7 +1577,7 @@ run_quick_deploy() {
 
   case "$CERT_MODE" in
     letsencrypt)
-      [[ -n "$ARG_DOMAIN" ]] || { NON_INTERACTIVE="$prev_ni"; fail_or_return "缺少 --domain"; return 1; }
+      [[ -n "$ARG_DOMAIN" ]] || { NON_INTERACTIVE="$prev_ni"; fail_or_return "Let's Encrypt 模式需要 --domain"; return 1; }
       SNI_HOST="$ARG_DOMAIN"; CONNECT_HOST="$ARG_DOMAIN"
       ;;
     self-signed)
@@ -1347,12 +1585,12 @@ run_quick_deploy() {
       CONNECT_HOST="$pub_ip"
       ;;
     provided)
-      [[ -n "$ARG_CERT_CHAIN" && -n "$ARG_CERT_KEY" ]] || { NON_INTERACTIVE="$prev_ni"; fail_or_return "缺少 --cert-chain 或 --cert-key"; return 1; }
+      [[ -n "$ARG_CERT_CHAIN" && -n "$ARG_CERT_KEY" ]] || { NON_INTERACTIVE="$prev_ni"; fail_or_return "需要同时提供 --cert-chain 与 --cert-key"; return 1; }
       CERT_CHAIN="$ARG_CERT_CHAIN"; CERT_KEY="$ARG_CERT_KEY"
       SNI_HOST="${ARG_SNI:-${ARG_DOMAIN:-$pub_ip}}"
       CONNECT_HOST="${ARG_DOMAIN:-$pub_ip}"
       ;;
-    *) NON_INTERACTIVE="$prev_ni"; fail_or_return "无效 --cert-mode"; return 1 ;;
+    *) NON_INTERACTIVE="$prev_ni"; fail_or_return "无效 --cert-mode: $CERT_MODE"; return 1 ;;
   esac
 
   if [[ -n "$ARG_PORT" ]]; then
@@ -1364,9 +1602,9 @@ run_quick_deploy() {
       NON_INTERACTIVE="$prev_ni"; fail_or_return "无效端口: $ARG_PORT"; return 1
     fi
   else
-    if is_port_in_use 443 tcp; then
+    if is_port_in_use 443 all; then
       PORT="$(pick_random_port)"
-      warn "443 已占用，改用 ${PORT}"
+      warn "443 已被占用，改用随机端口 ${PORT}"
     else
       PORT="443"
     fi
@@ -1383,11 +1621,13 @@ run_quick_deploy() {
   AUTH_CODE="${ARG_AUTH_CODE:-404}"
   ENABLE_SUB="${ARG_SUBSCRIPTION:-false}"
   SUB_PATH="${ARG_SUB_PATH:-/subscription}"
+  SPEEDTEST_ENABLE="true"
+  SPEEDTEST_PATH=""
   local do_bbr="${ARG_BBR:-true}"
   local user="${ARG_USER:-surge}"
   local pass="${ARG_PASS:-$(gen_random_str 20)}"
 
-  info "一键部署: ${CONNECT_HOST}:${PORT} | ${CERT_MODE} | ${PROTO_MODE}"
+  info "参数: ${CONNECT_HOST}:${PORT}，证书 ${CERT_MODE}，协议 $(proto_label)，IPv6 出站 ${IPV6_AVAILABLE}"
   local rc=0
   deploy_core "$user" "$pass" "$do_bbr" || rc=$?
   NON_INTERACTIVE="$prev_ni"
@@ -1402,16 +1642,18 @@ run_step_by_step_wizard() {
 
   local pub_ip
   pub_ip="${ARG_IP:-$(detect_public_ipv4)}"
-  IPV6_AVAILABLE="$(detect_ipv6_available)"
-  echo ""
-  echo -e "${BOLD}分步部署${NC}  IPv4: ${pub_ip:-未知} | IPv6: ${IPV6_AVAILABLE}"
-  hr
+  title "分步部署  共 6 步，直接回车即使用推荐值"
+  echo "检测到公网 IPv4: ${pub_ip:-未知}"
 
   # 1. 证书
-  echo "1) Let's Encrypt 域名证书  2) 自签证书  3) 已有证书"
+  echo ""
+  echo -e "${BOLD}[1/6] 证书类型${NC}"
+  echo "  1) Let's Encrypt  需要已解析到本机的域名；最像正规网站，客户端无需指纹"
+  echo "  2) 自签证书       无需域名；客户端通过 SHA-256 指纹校验服务器"
+  echo "  3) 已有证书       使用自备的 fullchain.pem 与 privkey.pem"
   local cert_choice="2"
   [[ -n "$ARG_DOMAIN" ]] && cert_choice="1"
-  prompt_read "1/6 证书模式" "$cert_choice" cert_choice
+  prompt_read "选择" "$cert_choice" cert_choice
   case "$cert_choice" in
     1) CERT_MODE="letsencrypt" ;;
     2) CERT_MODE="self-signed" ;;
@@ -1420,149 +1662,185 @@ run_step_by_step_wizard() {
   esac
 
   # 2. 地址与 SNI
+  echo ""
+  echo -e "${BOLD}[2/6] 地址与 SNI${NC}"
   if [[ "$CERT_MODE" == "letsencrypt" ]]; then
+    tip "域名需提前添加 A 记录指向本机，并在云安全组放行 TCP 80"
     local dom="${ARG_DOMAIN:-}"
     while [[ -z "$dom" ]]; do
-      prompt_read "2/6 绑定域名" "" dom
+      prompt_read "绑定域名" "" dom
     done
     SNI_HOST="$dom"; CONNECT_HOST="$dom"
     local resolved
     resolved="$(resolve_domain_ips "$dom" || true)"
     if [[ -n "$pub_ip" && -n "$resolved" ]] && ! echo "$resolved" | grep -qx "$pub_ip"; then
-      warn "DNS 解析与本机 IP 不一致"
+      warn "域名当前解析到 $(echo "$resolved" | tr '\n' ' ')，与本机 IP 不一致"
       prompt_confirm "仍继续" "n" || return 1
     fi
-    prompt_read "邮箱(可空)" "${ARG_EMAIL:-}" ARG_EMAIL
+    prompt_read "证书通知邮箱，可留空" "${ARG_EMAIL:-}" ARG_EMAIL
   elif [[ "$CERT_MODE" == "self-signed" ]]; then
-    prompt_read "2/6 连接地址" "${pub_ip}" CONNECT_HOST
+    tip "连接地址是客户端连接用的 IP；SNI 是握手时声明的域名，可任意填写"
+    prompt_read "连接地址" "${pub_ip}" CONNECT_HOST
     [[ -n "$CONNECT_HOST" ]] || { warn "地址不能为空"; return 1; }
     prompt_read "TLS SNI" "${ARG_SNI:-$DEFAULT_SELFSIGNED_SNI}" SNI_HOST
   else
-    prompt_read "2/6 证书路径" "${ARG_CERT_CHAIN:-}" CERT_CHAIN
-    prompt_read "私钥路径" "${ARG_CERT_KEY:-}" CERT_KEY
+    prompt_read "证书链文件路径" "${ARG_CERT_CHAIN:-}" CERT_CHAIN
+    prompt_read "私钥文件路径" "${ARG_CERT_KEY:-}" CERT_KEY
     [[ -f "$CERT_CHAIN" && -f "$CERT_KEY" ]] || { warn "文件不存在"; return 1; }
     local cert_cn
     cert_cn="$(openssl x509 -in "$CERT_CHAIN" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' || true)"
-    prompt_read "TLS SNI" "${ARG_SNI:-${cert_cn:-$pub_ip}}" SNI_HOST
-    prompt_read "连接地址" "${ARG_DOMAIN:-${SNI_HOST}}" CONNECT_HOST
+    prompt_read "证书对应的域名 SNI" "${ARG_SNI:-${cert_cn:-$pub_ip}}" SNI_HOST
+    prompt_read "客户端连接地址" "${ARG_DOMAIN:-${SNI_HOST}}" CONNECT_HOST
   fi
 
   # 3. 端口
+  echo ""
+  echo -e "${BOLD}[3/6] 监听端口${NC}"
+  tip "443 最像普通 HTTPS 网站；若被占用或被运营商限速，可换其他端口或填 random"
   local default_port="${ARG_PORT:-443}"
-  if [[ "$default_port" == "443" ]] && is_port_in_use 443 tcp; then
+  if [[ "$default_port" == "443" ]] && is_port_in_use 443 all; then
     default_port="$(pick_random_port)"
+    warn "443 已被占用，推荐使用 ${default_port}"
   fi
   local input_port=""
   while true; do
-    prompt_read "3/6 监听端口(可填 random)" "$default_port" input_port
+    prompt_read "端口" "$default_port" input_port
     if [[ "$input_port" == "random" ]]; then
       PORT="$(pick_random_port)"; break
     elif validate_port "$input_port"; then
-      if is_port_in_use "$input_port" tcp; then
-        warn "端口 ${input_port} 已占用"; continue
+      if is_port_in_use "$input_port" all; then
+        warn "端口 ${input_port} 已被占用"; continue
       fi
       PORT="$input_port"; break
     else
-      warn "端口无效"
+      warn "端口无效，范围 1-65535"
     fi
   done
 
-  # 4. 协议与伪装
-  echo "1) dual(H2+H3)  2) h2  3) h3"
+  # 4. 协议与出站
+  echo ""
+  echo -e "${BOLD}[4/6] 传输协议${NC}"
+  echo "  1) H2 + H3 双协议  同时生成两个节点，可在客户端对比选择"
+  echo "  2) 仅 H2           走 TCP，最稳定，不受 UDP 限速影响"
+  echo "  3) 仅 H3           走 QUIC/UDP，丢包环境延迟低，但国内常被限速"
   local pc="1"
-  prompt_read "4/6 传输协议" "$pc" pc
+  prompt_read "选择" "$pc" pc
   case "$pc" in
     2|h2) resolve_proto_flags "h2" ;;
     3|h3) resolve_proto_flags "h3" ;;
     *)    resolve_proto_flags "dual" ;;
   esac
-
+  echo ""
+  tip "认证失败码: 404 让未授权访问看起来像普通网站；407 是标准代理返回码"
   local ac="${ARG_AUTH_CODE:-404}"
-  prompt_read "认证失败码(404/407)" "$ac" ac
+  prompt_read "认证失败码" "$ac" ac
   case "$ac" in
     404|407|403|405) AUTH_CODE="$ac" ;;
     *) AUTH_CODE="404" ;;
   esac
+  echo ""
+  tip "IPv6 出站: 服务端只尝试第一个解析地址，IPv6 不稳定时会导致网站卡顿"
+  IPV6_AVAILABLE="false"
+  if prompt_confirm "开启 IPv6 出站" "n"; then
+    if ipv6_outbound_ok; then
+      IPV6_AVAILABLE="true"
+    else
+      warn "IPv6 出站测试失败，保持关闭"
+    fi
+  fi
 
   # 5. 账号
+  echo ""
+  echo -e "${BOLD}[5/6] 客户端账号${NC}"
+  tip "用户名只能包含字母、数字和 . _ -；密码默认随机生成 20 位"
   local user="" pass=""
   while true; do
-    prompt_read "5/6 用户名" "${ARG_USER:-surge}" user
+    prompt_read "用户名" "${ARG_USER:-surge}" user
     validate_username "$user" && break
-    warn "用户名仅允许字母/数字/._-"
+    warn "用户名格式不正确"
   done
   prompt_read "密码" "${ARG_PASS:-$(gen_random_str 20)}" pass
   [[ -n "$pass" ]] || { warn "密码不能为空"; return 1; }
 
-  # 6. 内核优化与订阅
+  # 6. 附加功能
+  echo ""
+  echo -e "${BOLD}[6/6] 附加功能${NC}"
   ENABLE_SUB="false"
   SUB_PATH="/subscription"
-  if [[ "$CERT_MODE" != "self-signed" ]] && prompt_confirm "开启官方订阅端点" "n"; then
-    ENABLE_SUB="true"
-    prompt_read "订阅路径" "/sub-$(gen_random_str 8)" SUB_PATH
-    [[ "$SUB_PATH" != /* ]] && SUB_PATH="/${SUB_PATH}"
+  SPEEDTEST_ENABLE="true"
+  SPEEDTEST_PATH=""
+  if [[ "$CERT_MODE" != "self-signed" ]]; then
+    tip "官方订阅供 TrustTunnel 官方 App 自动更新配置，Surge 用户不需要"
+    if prompt_confirm "开启官方订阅" "n"; then
+      ENABLE_SUB="true"
+      prompt_read "订阅路径" "/sub-$(gen_random_str 8)" SUB_PATH
+      [[ "$SUB_PATH" != /* ]] && SUB_PATH="/${SUB_PATH}"
+    fi
   fi
+  tip "内核调优开启 BBR 与大缓冲区，显著提升跨境传输速度"
   local do_bbr="false"
-  prompt_confirm "6/6 开启 BBR 与大缓冲调优" "y" && do_bbr="true"
+  prompt_confirm "开启内核调优" "y" && do_bbr="true"
 
   hr
-  echo "地址: ${CONNECT_HOST}:${PORT} | SNI: ${SNI_HOST} | 协议: ${PROTO_MODE} | 用户: ${user}"
-  prompt_confirm "确认部署" "y" || return 0
+  echo "地址 ${CONNECT_HOST}:${PORT}  SNI ${SNI_HOST}  证书 ${CERT_MODE}"
+  echo "协议 $(proto_label)  IPv6 出站 ${IPV6_AVAILABLE}  用户 ${user}"
+  prompt_confirm "确认以上信息并开始部署" "y" || return 0
   deploy_core "$user" "$pass" "$do_bbr"
 }
 
 # ------------------------------- 日常管理模块 ---------------------------------
 show_status() {
-  echo ""
-  echo -e "${BOLD}运行状态${NC}"
-  hr
+  title "运行状态"
   if [[ ! -x "$BIN_PATH" ]]; then
-    warn "尚未安装"
+    warn "尚未安装 TrustTunnel"
     return 0
   fi
 
   local ver state
   ver="$("$BIN_PATH" --version 2>/dev/null || echo unknown)"
   if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-    state="${GREEN}active${NC}"
+    state="${GREEN}运行中${NC}"
   else
-    state="${RED}inactive${NC}"
+    state="${RED}已停止${NC}"
   fi
-  echo -e "状态: ${state} | 版本: ${ver}"
+  echo -e "服务: ${state}    核心版本: ${ver}"
   if load_meta; then
-    echo "地址: ${CONNECT_HOST}:${PORT} | 协议: ${PROTO_MODE} | 证书: ${CERT_MODE}"
-    echo "SNI : ${SNI_HOST} | 到期: $(get_cert_expiry "$CERT_CHAIN" 2>/dev/null || echo 未知)"
+    echo "地址: ${CONNECT_HOST}:${PORT}    协议: $(proto_label)"
+    echo "证书: ${CERT_MODE}    SNI: ${SNI_HOST}    到期: $(get_cert_expiry "$CERT_CHAIN" 2>/dev/null || echo 未知)"
   fi
   local cc wmem_def ucnt
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
   wmem_def="$(sysctl -n net.core.wmem_default 2>/dev/null || echo 0)"
   ucnt="$(list_credentials | wc -l | tr -d ' ')"
-  echo "内核: ${cc} | wmem: $((wmem_def / 1024))KB | 用户数: ${ucnt}"
+  echo "拥塞控制: ${cc}    UDP 缓冲: $((wmem_def / 1024))KB    用户数: ${ucnt}"
   hr
-  ss -tulnp 2>/dev/null | grep -E "trusttunnel_end|:${PORT:-443}([[:space:]]|$)" || echo "无监听端口"
+  echo "监听端口:"
+  ss -tulnp 2>/dev/null | grep -E "trusttunnel_end" || echo "  未检测到监听"
 }
 
 manage_users_menu() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
   while true; do
-    echo ""
-    echo -e "${BOLD}用户管理${NC}"
-    hr
+    title "用户管理  每个用户拥有独立账号，可分给不同设备或他人"
     local idx=0
     while IFS=$'\t' read -r u p; do
       [[ -z "$u" ]] && continue
       idx=$((idx + 1))
-      echo -e "  ${idx}. ${CYAN}${u}${NC}  ${DIM}${p}${NC}"
+      echo -e "  ${idx}. ${CYAN}${u}${NC}  密码 ${DIM}${p}${NC}"
     done < <(list_credentials)
     hr
-    echo " 1) 添加用户  2) 删除用户  3) 重置密码  4) 导出配置  0) 返回"
+    echo " 1) 添加用户     创建新账号并输出其节点配置"
+    echo " 2) 删除用户     立即失效，至少保留 1 个"
+    echo " 3) 重置密码     旧密码立即失效"
+    echo " 4) 导出全部     输出所有用户的节点配置"
+    echo " 0) 返回"
     local ch=""
     prompt_read "选择" "0" ch
     case "$ch" in
       1)
         local nu="" np=""
         prompt_read "用户名" "user$((idx + 1))" nu
-        validate_username "$nu" || { warn "用户名仅允许字母/数字/._-"; continue; }
+        validate_username "$nu" || { warn "用户名只能包含字母、数字和 . _ -"; continue; }
         if list_credentials | awk -F'\t' -v u="$nu" '$1==u {found=1} END {exit !found}'; then
           warn "用户已存在"; continue
         fi
@@ -1571,14 +1849,14 @@ manage_users_menu() {
         { list_credentials; printf "%s\t%s\n" "$nu" "$np"; } | write_credentials_from_pairs
         generate_full_surge_conf_file
         if systemctl restart "$SERVICE_NAME"; then
-          success "已添加 ${nu}"
+          success "已添加用户 ${nu}"
           print_surge_summary "$nu"
         else
           err "服务重启失败"
         fi
         ;;
       2)
-        [[ "$idx" -le 1 ]] && { warn "至少保留 1 个用户"; continue; }
+        [[ "$idx" -le 1 ]] && { warn "至少需要保留 1 个用户"; continue; }
         local du=""
         prompt_read "要删除的用户名" "" du
         [[ -z "$du" ]] && continue
@@ -1587,7 +1865,11 @@ manage_users_menu() {
         fi
         list_credentials | awk -F'\t' -v u="$du" '$1!=u {print}' | write_credentials_from_pairs
         generate_full_surge_conf_file
-        systemctl restart "$SERVICE_NAME" && success "已删除 ${du}" || err "服务重启失败"
+        if systemctl restart "$SERVICE_NAME"; then
+          success "已删除用户 ${du}"
+        else
+          err "服务重启失败"
+        fi
         ;;
       3)
         local ru="" rp=""
@@ -1601,7 +1883,7 @@ manage_users_menu() {
         list_credentials | awk -F'\t' -v u="$ru" -v p="$rp" 'BEGIN{OFS="\t"} $1==u{$2=p} {print}' | write_credentials_from_pairs
         generate_full_surge_conf_file
         if systemctl restart "$SERVICE_NAME"; then
-          success "已重置 ${ru} 密码"
+          success "已重置 ${ru} 的密码"
           print_surge_summary "$ru"
         else
           err "服务重启失败"
@@ -1617,39 +1899,36 @@ manage_users_menu() {
 manage_cert_menu() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
   while true; do
-    echo ""
-    echo -e "${BOLD}证书管理${NC}"
-    hr
-    echo "模式: ${CERT_MODE} | SNI: ${SNI_HOST}"
-    echo "路径: ${CERT_CHAIN}"
-    echo "到期: $(get_cert_expiry "$CERT_CHAIN" 2>/dev/null || echo 未知) ($(get_cert_validity_days "$CERT_CHAIN" 2>/dev/null || echo 0) 天)"
+    title "证书管理"
+    echo "类型: ${CERT_MODE}    SNI: ${SNI_HOST}"
+    echo "到期: $(get_cert_expiry "$CERT_CHAIN" 2>/dev/null || echo 未知)"
     echo "指纹: $(get_cert_sha256 "$CERT_CHAIN" 2>/dev/null || echo 未知)"
     hr
-    echo " 1) 续签 Let's Encrypt"
-    echo " 2) 重签 390 天自签证书"
-    echo " 3) 切换为 Let's Encrypt 域名证书"
-    echo " 4) 切换为已有证书文件"
+    echo " 1) 立即续签 Let's Encrypt   通常无需手动，系统会自动续签"
+    echo " 2) 重签自签证书             指纹会变化，客户端需同步更新"
+    echo " 3) 切换为 Let's Encrypt     需要已解析到本机的域名"
+    echo " 4) 切换为已有证书文件       使用自备证书"
     echo " 0) 返回"
     local ch=""
     prompt_read "选择" "0" ch
     case "$ch" in
       1)
         if [[ "$CERT_MODE" != "letsencrypt" ]]; then
-          warn "当前非 Let's Encrypt 模式"; continue
+          warn "当前不是 Let's Encrypt 证书"; continue
         fi
         command -v certbot >/dev/null 2>&1 || { warn "未安装 certbot"; continue; }
         if certbot renew; then
           systemctl reload "$SERVICE_NAME" 2>/dev/null || systemctl restart "$SERVICE_NAME" || true
           CERT_FINGERPRINT="$(get_cert_sha256 "$CERT_CHAIN" || true)"
           save_meta
-          success "续签并重载完成"
+          success "续签完成，服务已重载"
         else
-          err "续签失败"
+          err "续签失败，请检查 TCP 80 是否放行"
         fi
         ;;
       2)
         local ns=""
-        prompt_read "自签 SNI" "$SNI_HOST" ns
+        prompt_read "自签证书 SNI" "$SNI_HOST" ns
         [[ -z "$ns" ]] && continue
         CERT_MODE="self-signed"
         ENABLE_SUB="false"
@@ -1661,7 +1940,7 @@ manage_cert_menu() {
         local nd="" ne=""
         prompt_read "域名" "" nd
         [[ -z "$nd" ]] && continue
-        prompt_read "邮箱(可空)" "" ne
+        prompt_read "通知邮箱，可留空" "" ne
         if issue_letsencrypt_cert "$nd" "$ne"; then
           CERT_MODE="letsencrypt"
           SNI_HOST="$nd"
@@ -1671,11 +1950,11 @@ manage_cert_menu() {
         ;;
       4)
         local nc="" nk="" ns=""
-        prompt_read "证书链路径" "" nc
-        prompt_read "私钥路径" "" nk
+        prompt_read "证书链文件路径" "" nc
+        prompt_read "私钥文件路径" "" nk
         [[ -f "$nc" && -f "$nk" ]] || { warn "文件不存在"; continue; }
         openssl x509 -in "$nc" -noout >/dev/null 2>&1 || { warn "证书格式无效"; continue; }
-        prompt_read "对应 SNI" "$SNI_HOST" ns
+        prompt_read "证书对应的域名 SNI" "$SNI_HOST" ns
         CERT_MODE="provided"
         CERT_CHAIN="$nc"; CERT_KEY="$nk"; SNI_HOST="$ns"
         CERT_FINGERPRINT="$(get_cert_sha256 "$CERT_CHAIN")"
@@ -1689,24 +1968,27 @@ manage_cert_menu() {
 
 manage_service_menu() {
   while true; do
-    echo ""
-    echo -e "${BOLD}服务管理${NC}"
-    hr
-    echo " 1) 状态  2) 启动  3) 停止  4) 重启  5) 热重载  6) 日志  0) 返回"
+    title "服务管理"
+    echo " 1) 查看状态   服务、端口与内核参数"
+    echo " 2) 启动服务"
+    echo " 3) 停止服务   所有客户端将断开"
+    echo " 4) 重启服务   客户端会短暂断开后自动重连"
+    echo " 5) 热重载     重新加载证书，不中断连接"
+    echo " 6) 实时日志   按 Ctrl+C 退出"
+    echo " 0) 返回"
     local ch=""
     prompt_read "选择" "0" ch
+    if [[ "$ch" =~ ^[2-6]$ && ! -f "$SERVICE_FILE" ]]; then
+      warn "服务尚未安装"
+      continue
+    fi
     case "$ch" in
       1) show_status ;;
-      2) [[ -f "$SERVICE_FILE" ]] || { warn "服务未安装"; continue; }
-         systemctl start "$SERVICE_NAME" && success "已启动" || err "启动失败" ;;
-      3) [[ -f "$SERVICE_FILE" ]] || { warn "服务未安装"; continue; }
-         systemctl stop "$SERVICE_NAME" && success "已停止" || err "停止失败" ;;
-      4) [[ -f "$SERVICE_FILE" ]] || { warn "服务未安装"; continue; }
-         systemctl restart "$SERVICE_NAME" && success "已重启" || err "重启失败" ;;
-      5) [[ -f "$SERVICE_FILE" ]] || { warn "服务未安装"; continue; }
-         systemctl reload "$SERVICE_NAME" && success "已热重载" || err "热重载失败" ;;
-      6) [[ -f "$SERVICE_FILE" ]] || { warn "服务未安装"; continue; }
-         journalctl -u "$SERVICE_NAME" -n 50 -f || true ;;
+      2) systemctl start "$SERVICE_NAME" && success "已启动" || err "启动失败" ;;
+      3) systemctl stop "$SERVICE_NAME" && success "已停止" || err "停止失败" ;;
+      4) systemctl restart "$SERVICE_NAME" && success "已重启" || err "重启失败" ;;
+      5) systemctl reload "$SERVICE_NAME" && success "已热重载" || err "热重载失败" ;;
+      6) journalctl -u "$SERVICE_NAME" -n 50 -f || true ;;
       0) return 0 ;;
       *) warn "无效选项" ;;
     esac
@@ -1715,10 +1997,11 @@ manage_service_menu() {
 
 update_trusttunnel() {
   [[ -x "$BIN_PATH" ]] || { fail_or_return "尚未安装 TrustTunnel"; return 1; }
+  title "更新核心  升级 TrustTunnel 官方核心与本管理脚本"
   local cur_ver new_ver
   cur_ver="$("$BIN_PATH" --version 2>/dev/null || echo unknown)"
   new_ver="$(fetch_latest_tt_version)"
-  info "当前: ${cur_ver} -> 目标: ${new_ver}"
+  info "当前 ${cur_ver}，目标 ${new_ver}"
 
   install_tt_binary "$new_ver" || return 1
   if load_meta; then
@@ -1728,21 +2011,28 @@ update_trusttunnel() {
   install_self_shortcut true
   if systemctl start "$SERVICE_NAME"; then
     sleep 1
-    systemctl is-active --quiet "$SERVICE_NAME" && success "核心与管理脚本已更新至 ${new_ver}" || err "启动异常"
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+      success "已更新至 ${new_ver}，管理脚本同步更新"
+    else
+      err "服务启动异常，请查看日志"
+    fi
   else
-    err "启动失败，请查看日志"
+    err "服务启动失败，请查看日志"
   fi
 }
 
 uninstall_trusttunnel() {
-  prompt_confirm "确认彻底卸载 TrustTunnel" "n" || return 0
+  title "彻底卸载"
+  warn "将删除服务、核心、配置与自签证书；Let's Encrypt 证书保留"
+  prompt_confirm "确认卸载" "n" || return 0
   systemctl stop "$SERVICE_NAME" 2>/dev/null || true
   systemctl disable "$SERVICE_NAME" 2>/dev/null || true
   rm -f "$SERVICE_FILE" "$CERTBOT_HOOK" "$SYSCTL_FILE" /usr/local/bin/tt /usr/local/bin/trusttunnel-ctl
   systemctl daemon-reload 2>/dev/null || true
   rm -rf "$INSTALL_DIR"
-  success "已卸载完成"
+  success "卸载完成"
   [[ "$IN_MENU" -eq 1 ]] && exit 0
+  return 0
 }
 
 # ------------------------------- 交互主菜单 -----------------------------------
@@ -1752,31 +2042,36 @@ show_main_menu() {
     local status_line="${DIM}未安装${NC}"
     if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
       local extra=""
-      extra="$(load_meta 2>/dev/null && echo "${CONNECT_HOST}:${PORT} ${PROTO_MODE}" || true)"
-      status_line="${GREEN}运行中${NC} ${extra}"
+      extra="$(load_meta 2>/dev/null && echo "${CONNECT_HOST}:${PORT}  $(proto_label)" || true)"
+      status_line="${GREEN}运行中${NC}  ${extra}"
     elif [[ -x "$BIN_PATH" ]]; then
       status_line="${YELLOW}已停止${NC}"
     fi
 
     echo ""
-    echo -e "${CYAN}${BOLD}TrustTunnel v${SCRIPT_VERSION}${NC}  |  ${status_line}"
+    echo -e "${CYAN}${BOLD}TrustTunnel 管理面板 v${SCRIPT_VERSION}${NC}"
+    echo -e "状态: ${status_line}"
     hr
-    echo "  1) 一键部署"
-    echo "  2) 分步部署"
-    echo "  3) 修改配置"
-    echo "  4) 查看节点"
-    echo "  5) 用户管理"
-    echo "  6) 证书管理"
-    echo "  7) 服务管理"
-    echo "  8) 性能调优"
-    echo "  9) 环境体检"
-    echo " 10) 更新核心"
-    echo " 11) 彻底卸载"
+    echo -e " ${BOLD}部署${NC}"
+    echo "  1) 一键部署     全自动安装，适合新手"
+    echo "  2) 分步部署     逐项选择证书、端口、协议"
+    echo -e " ${BOLD}配置${NC}"
+    echo "  3) 修改配置     端口、协议、SNI、IPv6 等，自动生效"
+    echo "  4) 查看节点     输出 Surge、小火箭、Clash 配置"
+    echo "  5) 用户管理     添加、删除用户或重置密码"
+    echo "  6) 证书管理     续签、重签或切换证书类型"
+    echo -e " ${BOLD}维护${NC}"
+    echo "  7) 服务管理     启动、停止、重启、查看日志"
+    echo "  8) 性能调优     应用最新优化，账号不变"
+    echo "  9) 环境体检     检查端口、握手、证书、内核"
+    echo " 10) 测速诊断     定位慢在 VPS、服务端还是线路"
+    echo " 11) 更新核心     升级 TrustTunnel 与本脚本"
+    echo " 12) 彻底卸载"
     echo "  0) 退出"
     hr
 
     local choice=""
-    prompt_read "输入编号" "1" choice
+    prompt_read "输入编号" "4" choice
     case "$choice" in
       1)  run_quick_deploy || true ;;
       2)  run_step_by_step_wizard || true ;;
@@ -1787,14 +2082,15 @@ show_main_menu() {
       7)  manage_service_menu || true ;;
       8)  run_tune_existing || true ;;
       9)  run_doctor || true ;;
-      10) update_trusttunnel || true ;;
-      11) uninstall_trusttunnel || true ;;
+      10) run_speedtest || true ;;
+      11) update_trusttunnel || true ;;
+      12) uninstall_trusttunnel || true ;;
       0)  exit 0 ;;
       *)  warn "无效选项" ;;
     esac
 
     if [[ -r /dev/tty ]]; then
-      printf "\n%b回车继续...%b" "$DIM" "$NC" >&2
+      printf "\n%b按回车返回主菜单...%b" "$DIM" "$NC" >&2
       read -r _ </dev/tty || true
     fi
   done
@@ -1808,45 +2104,52 @@ TrustTunnel 管理脚本 v${SCRIPT_VERSION}
 用法: tt [子命令] [选项]
 
 子命令:
-  menu        交互菜单
-  quick       一键部署
-  install     分步部署
-  edit        修改运行配置
-  surge       查看节点配置
+  menu        打开交互菜单，默认
+  quick       一键部署，全自动
+  install     分步部署，逐项选择
+  edit        修改端口、协议、SNI、IPv6 等运行参数
+  surge       输出 Surge、小火箭、Clash 节点配置
   users       用户管理
   cert        证书管理
-  service     服务管理
-  tune        无损性能调优
+  service     服务启停与日志
+  tune        应用最新性能优化，账号与证书不变
   doctor      环境体检
+  speedtest   测速诊断，定位慢速原因
   status      运行状态
-  bbr         内核调优并重启
-  update      更新核心与脚本
+  bbr         仅重新应用内核调优并重启服务
+  update      更新核心与本脚本
   uninstall   彻底卸载
 
 部署选项:
-  --domain <域名>        绑定域名
-  --sni <SNI>            TLS SNI
-  --ip <IP>              公网 IP
-  --port <端口|random>   监听端口
-  --proto <dual|h2|h3>   传输协议
-  --cert-mode <模式>     auto|letsencrypt|self-signed|provided
-  --cert-chain <路径>    证书链文件
-  --cert-key <路径>      私钥文件
-  --email <邮箱>         ACME 邮箱
-  --user <用户名>        初始用户名
-  --pass <密码>          初始密码
-  --auth-code <码>       404|407|403|405
+  --domain <域名>        绑定域名，自动申请 Let's Encrypt 证书
+  --sni <SNI>            自签模式的 TLS SNI
+  --ip <IP>              指定公网 IP，默认自动探测
+  --port <端口|random>   监听端口，默认 443
+  --proto <dual|h2|h3>   传输协议，默认 dual
+  --cert-mode <模式>     auto | letsencrypt | self-signed | provided
+  --cert-chain <路径>    已有证书的证书链文件
+  --cert-key <路径>      已有证书的私钥文件
+  --email <邮箱>         Let's Encrypt 通知邮箱
+  --user <用户名>        初始用户名，默认 surge
+  --pass <密码>          初始密码，默认随机
+  --auth-code <码>       认证失败返回码 404 | 407 | 403 | 405
+  --ipv6                 开启 IPv6 出站，需 VPS 有稳定 IPv6
   --subscription         开启官方订阅
-  --bbr / --no-bbr       内核调优开关
+  --bbr / --no-bbr       是否应用内核调优，默认开启
   --version <vX.Y.Z>     指定核心版本
   --yes, -y              非交互执行
+
+示例:
+  bash install.sh quick
+  bash install.sh quick --domain vpn.example.com --email me@example.com
+  bash install.sh quick --proto h2 --port 8443
 EOF
 }
 
 parse_args() {
   if [[ $# -gt 0 ]]; then
     case "$1" in
-      menu|quick|install|edit|surge|status|users|user|cert|service|tune|doctor|bbr|update|uninstall)
+      menu|quick|install|edit|surge|status|users|user|cert|service|tune|doctor|speedtest|bbr|update|uninstall)
         SUBCMD="$1"; shift ;;
       -h|--help)
         usage; exit 0 ;;
@@ -1858,12 +2161,13 @@ parse_args() {
       --yes|-y)       NON_INTERACTIVE=1; shift ;;
       --h3)           ARG_H3="true"; shift ;;
       --no-h3)        ARG_H3="false"; shift ;;
+      --ipv6)         ARG_IPV6="true"; shift ;;
       --subscription) ARG_SUBSCRIPTION="true"; shift ;;
       --bbr)          ARG_BBR="true"; shift ;;
       --no-bbr)       ARG_BBR="false"; shift ;;
       -h|--help)      usage; exit 0 ;;
       --domain|--sni|--ip|--port|--proto|--cert-mode|--cert-chain|--cert-key|--email|--user|--pass|--auth-code|--sub-path|--version)
-        [[ $# -ge 2 ]] || die "缺少参数值: $1"
+        [[ $# -ge 2 ]] || die "参数 $1 缺少取值"
         case "$1" in
           --domain)     ARG_DOMAIN="$2" ;;
           --sni)        ARG_SNI="$2" ;;
@@ -1882,7 +2186,7 @@ parse_args() {
         esac
         shift 2
         ;;
-      *) die "未知参数: $1" ;;
+      *) die "未知参数: $1，使用 --help 查看用法" ;;
     esac
   done
 }
@@ -1903,6 +2207,7 @@ main() {
     service)    manage_service_menu ;;
     tune)       run_tune_existing ;;
     doctor)     run_doctor ;;
+    speedtest)  run_speedtest ;;
     bbr)        apply_network_tuning true ;;
     update)     update_trusttunnel ;;
     uninstall)  uninstall_trusttunnel ;;

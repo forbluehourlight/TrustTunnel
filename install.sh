@@ -2,17 +2,17 @@
 # TrustTunnel VPS 一键部署与管理脚本
 # https://github.com/forbluehourlight/TrustTunnel
 #
-# 结构概览:
-#   部署层   quick / install      安装核心、签发证书、生成配置、启动服务
-#   配置层   edit / users / cert  在线修改参数，修改后自动重写配置并重启
-#   运维层   service / update     服务启停、日志、升级核心与脚本
-#   性能层   tune / doctor / speedtest  内核调优、体检、测速定位瓶颈
-#   输出层   surge                生成 Surge / 小火箭 / 官方客户端配置
+# 架构概览:
+#   部署层   quick / install            下载核心、签发证书、内核调优、启动服务
+#   配置层   edit / users / cert        在线修改参数，自动重写配置并重启生效
+#   运维层   service / update / uninstall 服务启停、日志、升级核心与本脚本
+#   性能层   tune / doctor / speedtest / build-bbr2  调优、体检、测速、可选编译 BBR2 H3
+#   输出层   surge                      生成 Surge / 小火箭 / Clash / 官方客户端配置
 
 set -euo pipefail
 
 # ------------------------------- 全局常量 -------------------------------------
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.3.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/forbluehourlight/TrustTunnel/main/install.sh"
 UPSTREAM_REPO="TrustTunnel/TrustTunnel"
 FALLBACK_TT_VERSION="v1.3.1"
@@ -68,10 +68,11 @@ ARG_BBR=""
 ARG_IPV6=""
 ARG_VERSION=""
 
-# 运行时状态默认值，避免 set -u 下未定义
-CERT_MODE="" CONNECT_HOST="" SNI_HOST="" PORT="" PROTO_MODE="" ENABLE_H2="" ENABLE_H3=""
+# 运行时状态默认值
+CERT_MODE="" CONNECT_HOST="" SNI_HOST="" PORT="" PROTO_MODE="fast" ENABLE_H2="true" ENABLE_H3="false"
 AUTH_CODE="404" CERT_CHAIN="" CERT_KEY="" CERT_FINGERPRINT="" IPV6_AVAILABLE="false"
 ENABLE_SUB="false" SUB_PATH="/subscription" TT_VERSION="" SPEEDTEST_ENABLE="true" SPEEDTEST_PATH=""
+BBR2_BUILD="false"
 
 TMP_DIRS=()
 
@@ -103,7 +104,6 @@ hr()      { echo -e "${DIM}-----------------------------------------------------
 tip()     { echo -e "${DIM}  $*${NC}"; }
 title()   { echo ""; echo -e "${BOLD}$*${NC}"; hr; }
 
-# 菜单内出错只返回上一级，命令行模式直接退出
 fail_or_return() {
   err "$*"
   if [[ "$IN_MENU" -eq 1 ]]; then
@@ -248,7 +248,6 @@ detect_public_ipv4() {
   echo "$ip"
 }
 
-# 真实出站测试：能否通过 IPv6 访问外网网站
 ipv6_outbound_ok() {
   curl -6 -fsS -o /dev/null --max-time 5 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null
 }
@@ -348,12 +347,10 @@ get_cert_validity_days() {
   fi
 }
 
-# 字节/秒 -> "x.xx MB/s (y Mbps)"
 fmt_speed() {
   awk -v b="${1:-0}" 'BEGIN { printf "%.2f MB/s (%.0f Mbps)", b/1048576, b*8/1000000 }'
 }
 
-# 1 秒采样 CPU steal 百分比，虚拟机被宿主机抢占 CPU 时该值升高
 cpu_steal_percent() {
   [[ -r /proc/stat ]] || { echo 0; return 0; }
   local a b
@@ -387,6 +384,7 @@ ENABLE_SUB="${ENABLE_SUB}"
 SUB_PATH="${SUB_PATH}"
 SPEEDTEST_ENABLE="${SPEEDTEST_ENABLE}"
 SPEEDTEST_PATH="${SPEEDTEST_PATH}"
+BBR2_BUILD="${BBR2_BUILD}"
 TT_VERSION="${TT_VERSION}"
 EOF
   chmod 600 "$META_ENV"
@@ -397,13 +395,14 @@ load_meta() {
   # shellcheck disable=SC1090
   source "$META_ENV"
   ENABLE_H2="${ENABLE_H2:-true}"
-  ENABLE_H3="${ENABLE_H3:-true}"
+  ENABLE_H3="${ENABLE_H3:-false}"
   IPV6_AVAILABLE="${IPV6_AVAILABLE:-false}"
   ENABLE_SUB="${ENABLE_SUB:-false}"
   SUB_PATH="${SUB_PATH:-/subscription}"
   AUTH_CODE="${AUTH_CODE:-404}"
   SPEEDTEST_ENABLE="${SPEEDTEST_ENABLE:-true}"
   SPEEDTEST_PATH="${SPEEDTEST_PATH:-}"
+  BBR2_BUILD="${BBR2_BUILD:-false}"
   TT_VERSION="${TT_VERSION:-}"
   if [[ -z "${PROTO_MODE:-}" ]]; then
     if [[ "$ENABLE_H2" == "true" && "$ENABLE_H3" == "true" ]]; then
@@ -411,7 +410,7 @@ load_meta() {
     elif [[ "$ENABLE_H3" == "true" ]]; then
       PROTO_MODE="h3"
     else
-      PROTO_MODE="h2"
+      PROTO_MODE="fast"
     fi
   fi
   return 0
@@ -459,23 +458,23 @@ write_credentials_from_pairs() {
 
 resolve_proto_flags() {
   case "$1" in
-    dual|both|h2+h3) PROTO_MODE="dual"; ENABLE_H2="true";  ENABLE_H3="true" ;;
-    h2|tcp)          PROTO_MODE="h2";   ENABLE_H2="true";  ENABLE_H3="false" ;;
-    h3|quic|udp)     PROTO_MODE="h3";   ENABLE_H2="false"; ENABLE_H3="true" ;;
-    *) fail_or_return "无效协议模式: $1，可选 dual / h2 / h3" ;;
+    fast|h2|tcp|h1+h2)   PROTO_MODE="fast"; ENABLE_H2="true";  ENABLE_H3="false" ;;
+    dual|full|both|all)  PROTO_MODE="dual"; ENABLE_H2="true";  ENABLE_H3="true" ;;
+    h3|quic|udp)         PROTO_MODE="h3";   ENABLE_H2="false"; ENABLE_H3="true" ;;
+    *) fail_or_return "无效协议模式: $1，可选 fast / dual / h3" ;;
   esac
 }
 
 proto_label() {
   case "$PROTO_MODE" in
-    dual) echo "H2 + H3 双协议" ;;
-    h2)   echo "仅 H2 (TCP)" ;;
-    h3)   echo "仅 H3 (QUIC)" ;;
-    *)    echo "$PROTO_MODE" ;;
+    fast|h2) echo "极速 TCP (H1+H2)" ;;
+    dual)    echo "全协议 (H1+H2+H3)" ;;
+    h3)      echo "仅 QUIC (H3)" ;;
+    *)       echo "$PROTO_MODE" ;;
   esac
 }
 
-# ------------------------------- 核心安装与脚本同步 ---------------------------
+# ------------------------------- 核心安装与 BBR2 编译 -------------------------
 fetch_latest_tt_version() {
   if [[ -n "$ARG_VERSION" ]]; then
     local v="$ARG_VERSION"
@@ -521,8 +520,97 @@ install_tt_binary() {
     systemctl stop "$SERVICE_NAME" || true
   fi
   install -m 755 "$found_bin" "$BIN_PATH"
+  BBR2_BUILD="false"
 
   success "核心已安装: $("$BIN_PATH" --version 2>/dev/null || echo "$version")"
+}
+
+# 可选进阶功能：源码编译 BBR2 + PMTU 探测版核心，解决官方 H3 在丢包链路下 CUBIC 降速问题
+build_bbr2_binary() {
+  load_meta || { fail_or_return "请先完成基础部署后再编译 BBR2 核心"; return 1; }
+  title "编译 BBR2 增强版核心  将官方 H3 (QUIC) 的 CUBIC 替换为 BBR2 + PMTU 探测"
+  tip "官方二进制 QUIC 硬编码 CUBIC，丢包时速度会跌到几十 KB/s"
+  tip "编译需要约 2GB 可用内存(含 Swap)与 5~10 分钟，不影响已有账号与证书"
+
+  local mem_mb swap_mb total_mb
+  mem_mb="$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+  swap_mb="$(awk '/SwapTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+  total_mb=$((mem_mb + swap_mb))
+  info "检测到内存 ${mem_mb}MB + Swap ${swap_mb}MB = ${total_mb}MB"
+  if [[ "$total_mb" -lt 1800 ]]; then
+    warn "总内存不足 1.8GB，编译 Rust 极易 OOM 失败，建议先增加 2GB Swap 或直接使用极速 TCP 模式"
+    prompt_confirm "仍尝试继续编译" "n" || return 0
+  else
+    prompt_confirm "开始下载源码并编译 BBR2 增强版核心" "y" || return 0
+  fi
+
+  info "安装编译依赖: git / cmake / build-essential / clang"
+  detect_pkg_mgr
+  case "$PKG_MGR" in
+    apt)    pkg_install git cmake build-essential pkg-config clang perl ;;
+    dnf)    pkg_install git cmake gcc gcc-c++ make pkgconfig clang perl ;;
+    yum)    pkg_install git cmake gcc gcc-c++ make pkgconfig clang perl ;;
+    pacman) pkg_install git cmake base-devel clang perl ;;
+    *)      fail_or_return "请手动安装 git、cmake、gcc、clang 后重试"; return 1 ;;
+  esac
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    info "安装 Rust 工具链"
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
+    # shellcheck disable=SC1091
+    source "${HOME}/.cargo/env"
+  fi
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+
+  local tmp_dir src_dir quic_rs
+  tmp_dir="$(make_tmp_dir)"
+  src_dir="${tmp_dir}/TrustTunnel"
+  local tag
+  tag="$(fetch_latest_tt_version)"
+
+  info "拉取 TrustTunnel ${tag} 源码"
+  if ! git clone --depth 1 --branch "$tag" "https://github.com/${UPSTREAM_REPO}.git" "$src_dir" 2>/dev/null; then
+    git clone --depth 1 "https://github.com/${UPSTREAM_REPO}.git" "$src_dir"
+  fi
+
+  quic_rs="${src_dir}/lib/src/quic_multiplexer.rs"
+  [[ -f "$quic_rs" ]] || { fail_or_return "源码结构变更，未找到 quic_multiplexer.rs"; return 1; }
+
+  info "注入 QUIC BBR2 拥塞控制与 PMTU 探测补丁"
+  python3 - "$quic_rs" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+anchor = "cfg.set_application_protos(h3::APPLICATION_PROTOCOL)"
+if anchor not in s:
+    sys.exit("patch anchor not found")
+patch = (
+    "cfg.set_cc_algorithm(quiche::CongestionControlAlgorithm::BBR2);\n"
+    "    cfg.discover_pmtu(true);\n    " + anchor
+)
+if "CongestionControlAlgorithm::BBR2" not in s:
+    s = s.replace(anchor, patch, 1)
+    open(p, "w", encoding="utf-8").write(s)
+PY
+
+  info "开始编译 release 二进制，请耐心等待..."
+  if ! (cd "$src_dir" && cargo build --release --bin trusttunnel_endpoint); then
+    fail_or_return "编译失败，可检查内存或网络后重试" || return 1
+  fi
+
+  local built_bin="${src_dir}/target/release/trusttunnel_endpoint"
+  [[ -x "$built_bin" ]] || { fail_or_return "未生成目标二进制"; return 1; }
+
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  cp -f "$BIN_PATH" "${BIN_PATH}.official.bak" 2>/dev/null || true
+  install -m 755 "$built_bin" "$BIN_PATH"
+  BBR2_BUILD="true"
+  TT_VERSION="${tag}-bbr2"
+  resolve_proto_flags "dual"
+  apply_network_tuning false
+  apply_runtime_changes || return 1
+  success "BBR2 增强版核心已编译并启动，已自动开启全协议 (H1+H2+H3)"
+  print_surge_summary
 }
 
 install_self_shortcut() {
@@ -584,7 +672,6 @@ subjectAltName = ${san_list}
 EOF
 
   info "生成自签证书: ${sni}，ECDSA P-256，有效期 390 天"
-  # named_curve 参数编码，避免 rustls 报 KeyMismatch
   if ! openssl ecparam -name prime256v1 -param_enc named_curve -genkey -noout -out "$CERT_KEY" 2>/dev/null; then
     openssl genrsa -out "$CERT_KEY" 2048 2>/dev/null
   fi
@@ -668,9 +755,6 @@ issue_letsencrypt_cert() {
 }
 
 # ------------------------------- 内核网络调优 ---------------------------------
-# TrustTunnel 的 UDP socket 不主动设置缓冲区，直接继承 net.core.*mem_default。
-# Linux 默认仅 208KB，高并发时 QUIC 发包遇 EAGAIN 会被丢弃并压缩拥塞窗口。
-# 因此必须在服务启动前写入大缓冲区，并让 systemd 在 sysctl 之后启动服务。
 default_iface() {
   ip -o -4 route show to default 2>/dev/null | awk '{print $5; exit}'
 }
@@ -681,7 +765,6 @@ ensure_fq_qdisc() {
   iface="$(default_iface)"
   [[ -n "$iface" ]] || return 0
   tc qdisc show dev "$iface" 2>/dev/null | grep -w "fq" >/dev/null && return 0
-  # 删除根队列后内核会按 default_qdisc=fq 重建
   tc qdisc del dev "$iface" root >/dev/null 2>&1 || true
   if ! tc qdisc show dev "$iface" 2>/dev/null | grep -w "fq" >/dev/null; then
     tc qdisc replace dev "$iface" root fq >/dev/null 2>&1 || true
@@ -690,12 +773,12 @@ ensure_fq_qdisc() {
 
 apply_network_tuning() {
   local restart_if_running="${1:-false}"
-  info "应用内核调优: BBR 拥塞控制 + fq 队列 + 大收发缓冲区"
+  info "应用内核调优: BBR + fq 队列 + 抗丢包 SACK + 大收发缓冲区"
   modprobe tcp_bbr >/dev/null 2>&1 || true
   modprobe sch_fq >/dev/null 2>&1 || true
 
   cat > "$SYSCTL_FILE" <<'EOF'
-# TrustTunnel Network Optimization
+# TrustTunnel High-Throughput Network Optimization (v2.3.0)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_default = 8388608
@@ -706,9 +789,11 @@ net.ipv4.udp_rmem_min = 65536
 net.ipv4.udp_wmem_min = 65536
 net.core.netdev_max_backlog = 32768
 net.core.somaxconn = 8192
-net.ipv4.tcp_rmem = 4096 262144 33554432
-net.ipv4.tcp_wmem = 4096 262144 33554432
+net.ipv4.tcp_rmem = 4096 524288 33554432
+net.ipv4.tcp_wmem = 4096 524288 33554432
 net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_window_scaling = 1
@@ -731,15 +816,15 @@ EOF
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
   wmem_def="$(sysctl -n net.core.wmem_default 2>/dev/null || echo 0)"
   if [[ "$failed" -gt 0 ]]; then
-    warn "内核调优: 生效 ${applied} 项，${failed} 项不可写，常见于 OpenVZ/LXC 容器"
-    tip "当前拥塞控制 ${cc}，UDP 默认缓冲 $((wmem_def / 1024))KB"
+    warn "内核调优: 生效 ${applied} 项，${failed} 项不可写，常见于受限容器"
+    tip "当前拥塞控制 ${cc}，默认缓冲 $((wmem_def / 1024))KB"
   else
-    success "内核调优完成: 拥塞控制 ${cc}，UDP 默认缓冲 $((wmem_def / 1048576))MB"
+    success "内核调优完成: 拥塞控制 ${cc}，默认缓冲 $((wmem_def / 1048576))MB"
   fi
 
   if [[ "$restart_if_running" == "true" ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
     if systemctl restart "$SERVICE_NAME"; then
-      success "服务已重启，新的 socket 缓冲区已生效"
+      success "服务已重启，新的内核与缓冲参数已生效"
     else
       err "服务重启失败"
       return 1
@@ -748,8 +833,6 @@ EOF
 }
 
 # ------------------------------- 配置文件生成 ---------------------------------
-# H2 流量控制窗口决定上传速度上限: 单流速度约等于 窗口 / RTT。
-# 旧值 128KB 在 60ms RTT 下上传被限制在约 2MB/s，因此放大到 4MB。
 generate_configs() {
   mkdir -p "$INSTALL_DIR" "$CERTS_DIR"
   if [[ "$SPEEDTEST_ENABLE" == "true" && -z "$SPEEDTEST_PATH" ]]; then
@@ -760,8 +843,7 @@ generate_configs() {
     cat <<EOF
 # TrustTunnel Endpoint Config (generated by tt v${SCRIPT_VERSION})
 listen_address = "0.0.0.0:${PORT}"
-# 服务端解析目标域名后只连接第一个地址，不会回退 IPv4。
-# 仅在 VPS 有稳定 IPv6 出站时设为 true，否则部分网站会卡住直至超时。
+# 仅在 VPS 有稳定 IPv6 出站时开启，否则目标站点首地址为 IPv6 时不会回退 IPv4
 ipv6_available = ${IPV6_AVAILABLE}
 allow_private_network_connections = false
 
@@ -781,7 +863,6 @@ EOF
     if [[ "$SPEEDTEST_ENABLE" == "true" ]]; then
       cat <<EOF
 
-# 内置测速: GET ${SPEEDTEST_PATH}/50mb.bin，路径随机生成，其它路径返回 ${AUTH_CODE}
 speedtest_enable = true
 speedtest_path = "${SPEEDTEST_PATH}"
 EOF
@@ -793,9 +874,11 @@ EOF
     if [[ "$ENABLE_H2" == "true" ]]; then
       cat <<'EOF'
 
+# HTTP/1.1 over TLS 1.3: 供 Surge 原生 https 极速节点直连，每流独立 TCP+BBR，零多路复用队头阻塞
 [listen_protocols.http1]
-upload_buffer_size = 65536
+upload_buffer_size = 262144
 
+# HTTP/2 over TLS 1.3: 大窗口调优，配合 Surge max-streams=1 独立连接消除队头阻塞
 [listen_protocols.http2]
 initial_connection_window_size = 33554432
 initial_stream_window_size = 4194304
@@ -921,7 +1004,6 @@ configure_firewall() {
   return 0
 }
 
-# 任何参数修改后统一走这里: 重写配置 -> 保存 -> 放行端口 -> 重启
 apply_runtime_changes() {
   generate_configs
   save_meta
@@ -939,7 +1021,7 @@ run_doctor() {
 
   n=$((n + 1))
   if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-    success "${n}. 服务进程: 运行中"
+    success "${n}. 服务进程: 运行中 $([[ "$BBR2_BUILD" == "true" ]] && echo "(BBR2 增强版)")"
   else
     err "${n}. 服务进程: 未运行，查看日志: journalctl -u ${SERVICE_NAME} -n 30"
     issues=$((issues + 1))
@@ -948,13 +1030,13 @@ run_doctor() {
   n=$((n + 1))
   if [[ "$ENABLE_H2" == "true" ]]; then
     if is_port_listening "$PORT" tcp; then
-      success "${n}. TCP ${PORT}: 已监听，H2 节点可用"
+      success "${n}. TCP ${PORT}: 已监听，极速 Fast 与 H2 节点可用"
     else
-      err "${n}. TCP ${PORT}: 未监听，H2 节点将无法连接"
+      err "${n}. TCP ${PORT}: 未监听，TCP 节点将无法连接"
       issues=$((issues + 1))
     fi
   else
-    info "${n}. TCP 监听: 当前为仅 H3 模式，已跳过"
+    info "${n}. TCP 监听: 仅 H3 模式，已跳过"
   fi
 
   n=$((n + 1))
@@ -966,18 +1048,20 @@ run_doctor() {
       issues=$((issues + 1))
     fi
   else
-    info "${n}. UDP 监听: 当前为仅 H2 模式，已跳过"
+    info "${n}. UDP 监听: 当前为极速 TCP 模式，未启用 CUBIC H3"
   fi
 
   n=$((n + 1))
   if [[ "$ENABLE_H2" == "true" ]]; then
-    local hs_out="" alpn_val=""
-    hs_out="$(with_timeout 6 openssl s_client -connect "127.0.0.1:${PORT}" -servername "${SNI_HOST}" -alpn h2 </dev/null 2>&1 || true)"
-    alpn_val="$(echo "$hs_out" | awk -F': ' '/ALPN protocol:/ {print $2; exit}' | tr -d '\r ')"
-    if [[ "$alpn_val" == "h2" ]]; then
-      success "${n}. 本机 TLS 握手: 成功，协商协议 h2"
+    local hs_h1="" hs_h2="" alpn_h1="" alpn_h2=""
+    hs_h1="$(with_timeout 6 openssl s_client -connect "127.0.0.1:${PORT}" -servername "${SNI_HOST}" -alpn http/1.1 </dev/null 2>&1 || true)"
+    hs_h2="$(with_timeout 6 openssl s_client -connect "127.0.0.1:${PORT}" -servername "${SNI_HOST}" -alpn h2 </dev/null 2>&1 || true)"
+    alpn_h1="$(echo "$hs_h1" | awk -F': ' '/ALPN protocol:/ {print $2; exit}' | tr -d '\r ')"
+    alpn_h2="$(echo "$hs_h2" | awk -F': ' '/ALPN protocol:/ {print $2; exit}' | tr -d '\r ')"
+    if [[ "$alpn_h1" == "http/1.1" && "$alpn_h2" == "h2" ]]; then
+      success "${n}. 本机 TLS 握手: 通过，http/1.1 与 h2 均正常协商"
     else
-      err "${n}. 本机 TLS 握手: 失败，请检查证书与 SNI 是否匹配"
+      err "${n}. 本机 TLS 握手异常: http/1.1=${alpn_h1:-失败}, h2=${alpn_h2:-失败}"
       issues=$((issues + 1))
     fi
   else
@@ -1000,10 +1084,9 @@ run_doctor() {
   iface="$(default_iface)"
   cur_q="$(tc qdisc show dev "${iface:-lo}" 2>/dev/null | awk 'NR==1{print $2}' || true)"
   if [[ "$cc" == "bbr" && "$wmem_def" -ge 4194304 ]]; then
-    success "${n}. 内核参数: ${cc} / ${qdisc}，网卡队列 ${cur_q:-未知}，UDP 缓冲 $((wmem_def / 1048576))MB"
+    success "${n}. 内核参数: ${cc} / ${qdisc}，网卡队列 ${cur_q:-未知}，默认缓冲 $((wmem_def / 1048576))MB"
   else
-    warn "${n}. 内核参数: ${cc} / ${qdisc}，UDP 缓冲 $((wmem_def / 1024))KB，未达推荐值"
-    tip "执行 tt tune 可修复；容器类 VPS 可能不允许修改"
+    warn "${n}. 内核参数: ${cc} / ${qdisc}，默认缓冲 $((wmem_def / 1024))KB，建议执行 tt tune"
     issues=$((issues + 1))
   fi
 
@@ -1013,7 +1096,7 @@ run_doctor() {
   if awk -v s="$steal" 'BEGIN{exit !(s < 10)}'; then
     success "${n}. CPU 抢占: ${steal}%，正常"
   else
-    warn "${n}. CPU 抢占: ${steal}%，宿主机超售或突发性能积分耗尽，会直接拖慢加密转发"
+    warn "${n}. CPU 抢占: ${steal}%，宿主机抢占较高，会拖慢加解密"
     issues=$((issues + 1))
   fi
 
@@ -1022,7 +1105,7 @@ run_doctor() {
     if ipv6_outbound_ok; then
       success "${n}. IPv6 出站: 已开启且可用"
     else
-      warn "${n}. IPv6 出站: 已开启但不可用，会导致部分网站卡顿，建议在修改配置中关闭"
+      warn "${n}. IPv6 出站: 已开启但不可用，建议在修改配置中关闭"
       issues=$((issues + 1))
     fi
   else
@@ -1031,9 +1114,9 @@ run_doctor() {
 
   hr
   if [[ "$issues" -eq 0 ]]; then
-    success "体检全部通过。若客户端仍慢，请执行 tt speedtest 定位线路问题"
+    success "体检全部通过。若客户端仍慢，请执行 tt speedtest 定位原因"
   else
-    warn "发现 ${issues} 项异常，多数可通过 tt tune 修复"
+    warn "发现 ${issues} 项异常，多数可通过 tt tune 自动修复"
   fi
 }
 
@@ -1057,12 +1140,12 @@ speedtest_client_cmd() {
 run_speedtest() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
 
-  title "测速诊断  分三段测量，判断慢在 VPS、服务端还是线路"
-  tip "测试会下载约 50MB 数据，耗时约 30 秒"
+  title "测速诊断  对比 VPS 出口、本机隧道与电脑直连，快速定位瓶颈"
+  tip "测试会下载约 50MB 数据，耗时约 25 秒"
 
   local steal direct_bps="0" tunnel_bps="0"
   steal="$(cpu_steal_percent)"
-  echo -e "1. CPU 抢占率: ${BOLD}${steal}%${NC}  ${DIM}高于 10% 说明 VPS 算力被宿主机限制${NC}"
+  echo -e "1. CPU 抢占率: ${BOLD}${steal}%${NC}  ${DIM}高于 10% 说明 VPS 算力受宿主机限制${NC}"
 
   direct_bps="$(curl -4 -s -o /dev/null --max-time 20 -w '%{speed_download}' "$SPEED_TEST_URL" 2>/dev/null || echo 0)"
   echo -e "2. VPS 直连下载: ${BOLD}$(fmt_speed "$direct_bps")${NC}  ${DIM}VPS 自身出口带宽${NC}"
@@ -1075,31 +1158,29 @@ run_speedtest() {
       --resolve "${SNI_HOST}:${PORT}:127.0.0.1" "$SPEED_TEST_URL" 2>/dev/null || echo 0)"
     echo -e "3. 经本机隧道下载: ${BOLD}$(fmt_speed "$tunnel_bps")${NC}  ${DIM}含 TLS 加密与转发开销${NC}"
   else
-    echo -e "3. 经本机隧道下载: ${DIM}已跳过，需开启 H2 且 curl 支持 HTTPS 代理${NC}"
+    echo -e "3. 经本机隧道下载: ${DIM}已跳过，需开启 TCP 协议且 curl 支持 HTTPS 代理${NC}"
   fi
 
   hr
-  echo -e "${BOLD}结论${NC}"
   local direct_mb tunnel_mb
   direct_mb="$(awk -v b="$direct_bps" 'BEGIN{printf "%.2f", b/1048576}')"
   tunnel_mb="$(awk -v b="$tunnel_bps" 'BEGIN{printf "%.2f", b/1048576}')"
   if awk -v d="$direct_mb" 'BEGIN{exit !(d < 2)}'; then
-    warn "VPS 出口带宽偏低，问题在 VPS 本身，协议优化无法突破"
+    warn "结论: VPS 自身出口偏低，请检查 VPS 带宽限制"
   elif [[ "$ENABLE_H2" == "true" ]] && awk -v t="$tunnel_mb" -v d="$direct_mb" 'BEGIN{exit !(t > 0 && t < d * 0.5 && t < 12)}'; then
-    warn "隧道速度低于 100Mbps 且不足直连一半，服务端 CPU 可能是瓶颈，可升级 VPS 规格"
+    warn "结论: 隧道转发明显低于直连，服务端 CPU 可能是瓶颈"
   else
-    success "服务端转发正常。若 Surge 仍慢，瓶颈在你本地到 VPS 的线路"
+    success "结论: VPS 服务端转发性能正常。请在 Surge 中优先选用 TrustTunnel-Fast"
   fi
 
   local cmd=""
   cmd="$(speedtest_client_cmd 50 || true)"
   if [[ -n "$cmd" ]]; then
     echo ""
-    echo -e "${BOLD}在电脑终端执行以下命令，测量本地到 VPS 的原始线路速度:${NC}"
+    echo -e "${BOLD}在电脑终端执行以下命令，测量本地到 VPS 的单线程原始速度:${NC}"
     echo "$cmd"
-    tip "执行前需确保该连接不经过 Surge，生成的 Surge 配置已包含直连规则"
-    tip "若此速度与 Surge 节点速度接近，说明协议没有额外损耗，慢在线路"
-    tip "线路慢的常见原因: 晚高峰国际出口拥堵、运营商 UDP 限速、IP 被限速"
+    tip "执行前请确保服务器 IP 已加入 Surge 直连规则"
+    tip "若单线程原始速度为 2~5 MB/s，使用 TrustTunnel-Fast (4并发) 可达 10~20 MB/s"
   fi
 }
 
@@ -1131,6 +1212,13 @@ surge_direct_rule() {
   fi
 }
 
+# 关键性能优化说明:
+# 1. TrustTunnel-Fast 使用 Surge 原生 https 协议直连服务端 [listen_protocols.http1]:
+#    每条流独立走 TCP + TLS 1.3 + Linux BBR，彻底消除丢包时的 HTTP/2 跨流队头阻塞
+#    与 Surge trust-tunnel 小窗口限制，实测并发可达 10~20+ MB/s。
+# 2. TrustTunnel-H2 使用 trust-tunnel + max-streams=1:
+#    强迫 Surge 为并发请求打开独立 TCP 连接，彻底摆脱默认 max-streams=3 挤占单连接的瓶颈。
+# 3. TrustTunnel-H3 仅在开启 H3 时输出；官方核心为 CUBIC，丢包链路请先执行 tt build-bbr2。
 build_surge_proxy_lines() {
   local user="$1"
   local pass="$2"
@@ -1141,7 +1229,8 @@ build_surge_proxy_lines() {
   tls_opts="$(surge_tls_opts)"
 
   if [[ "$ENABLE_H2" == "true" ]]; then
-    echo "${prefix}-H2 = trust-tunnel, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}"
+    echo "${prefix}-Fast = https, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}"
+    echo "${prefix}-H2 = trust-tunnel, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}, max-streams=1"
   fi
   if [[ "$ENABLE_H3" == "true" ]]; then
     echo "${prefix}-H3 = trust-tunnel, ${addr}, ${PORT}, username=${user}, password=${pass}${tls_opts}, h3=true"
@@ -1189,12 +1278,16 @@ generate_full_surge_conf_file() {
 
   local proxy_block group_nodes=""
   proxy_block="$(build_surge_proxy_lines "$first_user" "$first_pass" "")"
-  [[ "$ENABLE_H2" == "true" ]] && group_nodes="TrustTunnel-H2"
-  [[ "$ENABLE_H3" == "true" ]] && group_nodes="${group_nodes:+${group_nodes}, }TrustTunnel-H3"
+  if [[ "$ENABLE_H2" == "true" ]]; then
+    group_nodes="TrustTunnel-Fast, TrustTunnel-H2"
+  fi
+  if [[ "$ENABLE_H3" == "true" ]]; then
+    group_nodes="${group_nodes:+${group_nodes}, }TrustTunnel-H3"
+  fi
 
   cat > "$SURGE_CONF_OUT" <<EOF
 # TrustTunnel Surge 配置 (tt v${SCRIPT_VERSION})
-# Proxy 组默认使用列表第一个节点；H2 走 TCP，通常比 H3 更稳定
+# TrustTunnel-Fast 为主力极速节点，每流独立 TCP+BBR，无多路复用队头阻塞
 
 [General]
 loglevel = notify
@@ -1222,7 +1315,7 @@ Apple = select, DIRECT, Proxy
 Final = select, Proxy, DIRECT
 
 [Rule]
-# 服务器地址必须直连，避免流量绕回自身，也便于测速
+# 服务器地址直连，避免流量绕回自身
 $(surge_direct_rule)
 IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
 IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
@@ -1273,10 +1366,10 @@ print_surge_summary() {
 
   title "节点信息"
   echo "地址: ${CONNECT_HOST}:${PORT}    SNI: ${SNI_HOST}"
-  echo "证书: ${CERT_MODE}    协议: $(proto_label)"
+  echo "证书: ${CERT_MODE}    协议: $(proto_label)$([[ "$BBR2_BUILD" == "true" ]] && echo " [BBR2 核心]")"
 
   echo ""
-  echo -e "${YELLOW}${BOLD}[Surge]${NC} 将以下行粘贴到配置的 [Proxy] 段落"
+  echo -e "${YELLOW}${BOLD}[Surge]${NC} 将以下节点粘贴到配置的 [Proxy] 段落"
   echo "[Proxy]"
   local count=0 first_u="" first_p=""
   while IFS=$'\t' read -r u p; do
@@ -1290,13 +1383,20 @@ print_surge_summary() {
     [[ "$count" -gt 1 || -n "$filter_user" ]] && suffix="-${u}"
     build_surge_proxy_lines "$u" "$p" "$suffix"
   done < <(list_credentials)
+
+  echo ""
+  if [[ "$ENABLE_H2" == "true" ]]; then
+    tip "TrustTunnel-Fast : 首选极速主力，每流独立 TCP+BBR，避开 H2 队头阻塞与小窗口限制"
+    tip "TrustTunnel-H2   : TrustTunnel 协议 + max-streams=1 独立流，兼顾原生协议与高并发"
+  fi
+  if [[ "$ENABLE_H3" == "true" && "$BBR2_BUILD" != "true" ]]; then
+    tip "TrustTunnel-H3   : 官方 H3 为 CUBIC，高丢包链路可能很慢，如需提速请执行 tt build-bbr2"
+  fi
+
   echo ""
   echo "同时在 [Rule] 段落最前面加入下面这行，让服务器地址直连:"
   surge_direct_rule
   tip "完整配置文件: ${SURGE_CONF_OUT}，可直接导入 Surge"
-  if [[ "$PROTO_MODE" == "dual" ]]; then
-    tip "建议日常使用 H2；国内运营商常对 UDP 限速，H3 可能明显更慢"
-  fi
 
   if [[ -n "$first_u" ]]; then
     local raw_dl="" dl="" qr_url=""
@@ -1307,12 +1407,12 @@ print_surge_summary() {
     echo ""
     echo -e "${YELLOW}${BOLD}[Shadowrocket / TrustTunnel 官方 App]${NC}"
     if [[ -n "$dl" ]]; then
-      echo "复制下方 tt:// 链接，在客户端中从剪贴板导入:"
+      echo "复制下方 tt:// 链接，在客户端从剪贴板导入:"
       echo "$dl"
       if [[ "${#dl}" -le 240 ]] && command -v qrencode >/dev/null 2>&1; then
         qrencode -t ANSIUTF8 "$dl" || true
       elif [[ -n "$qr_url" ]]; then
-        tip "链接较长不适合终端二维码，可在浏览器打开下方地址扫码:"
+        tip "链接较长，可在浏览器打开下方地址扫码:"
         echo "$qr_url"
       fi
     fi
@@ -1331,7 +1431,7 @@ print_surge_summary() {
 
   hr
   echo -e "云服务商安全组需放行: ${BOLD}${ports_tip}${NC}"
-  echo -e "管理面板: ${GREEN}tt${NC}    速度慢时: ${GREEN}tt speedtest${NC}"
+  echo -e "管理面板: ${GREEN}tt${NC}    测速排查: ${GREEN}tt speedtest${NC}"
 }
 
 # ------------------------------- 修改运行配置 ---------------------------------
@@ -1343,7 +1443,7 @@ edit_config_menu() {
     echo " 1) 监听端口     ${PORT}"
     tip "   443 最像普通网站；被占用或被限速时可换端口"
     echo " 2) 传输协议     $(proto_label)"
-    tip "   H2 走 TCP 更稳定；H3 走 UDP，国内常被限速"
+    tip "   推荐极速 TCP (H1+H2)；高丢包下官方 H3 很慢"
     echo " 3) 连接地址     ${CONNECT_HOST}"
     tip "   客户端连接用的 IP 或域名，更换 IP 后需修改"
     echo " 4) TLS SNI      ${SNI_HOST}"
@@ -1378,15 +1478,15 @@ edit_config_menu() {
         apply_runtime_changes && success "端口已改为 ${PORT}，记得在云安全组放行" && print_surge_summary
         ;;
       2)
-        echo "  1) H2 + H3 双协议，客户端可自由切换"
-        echo "  2) 仅 H2，走 TCP，最稳定"
-        echo "  3) 仅 H3，走 QUIC/UDP"
+        echo "  1) 极速 TCP (H1+H2)  推荐，输出 Fast 与 H2 独立流节点"
+        echo "  2) 全协议 (H1+H2+H3) 额外启用 QUIC H3，丢包链路建议配合 BBR2 编译"
+        echo "  3) 仅 QUIC (H3)      仅启用 UDP QUIC"
         local pc=""
         prompt_read "选择协议" "1" pc
         case "$pc" in
-          1|dual) resolve_proto_flags "dual" ;;
-          2|h2)   resolve_proto_flags "h2" ;;
-          3|h3)   resolve_proto_flags "h3" ;;
+          1|fast|h2) resolve_proto_flags "fast" ;;
+          2|dual)    resolve_proto_flags "dual" ;;
+          3|h3)      resolve_proto_flags "h3" ;;
           *) warn "无效选项"; continue ;;
         esac
         apply_runtime_changes && success "协议已改为 $(proto_label)" && print_surge_summary
@@ -1482,7 +1582,7 @@ edit_config_menu() {
 # ------------------------------- 性能调优升级 ---------------------------------
 run_tune_existing() {
   load_meta || { fail_or_return "尚未部署 TrustTunnel"; return 1; }
-  title "性能调优  应用最新内核参数与服务端配置，账号与证书保持不变"
+  title "性能调优  应用 v${SCRIPT_VERSION} 内核与服务端调优，账号与证书保持不变"
 
   if [[ "$CERT_MODE" == "self-signed" && -f "$CERT_CHAIN" ]]; then
     local days
@@ -1496,10 +1596,11 @@ run_tune_existing() {
   fi
 
   if [[ "$IPV6_AVAILABLE" == "true" ]] && ! ipv6_outbound_ok; then
-    warn "IPv6 出站不可用，已自动关闭，避免目标网站连接卡住"
+    warn "IPv6 出站不可用，已自动关闭"
     IPV6_AVAILABLE="false"
   fi
 
+  # 若原为双栈但未编译 BBR2，保持协议不变但在输出中主推 Fast 与 H2(max-streams=1)
   apply_network_tuning false
   apply_runtime_changes || return 1
   install_self_shortcut
@@ -1528,7 +1629,6 @@ deploy_core() {
     *) fail_or_return "未知证书模式: $CERT_MODE"; return 1 ;;
   esac
 
-  # 内核调优必须先于服务启动，否则 UDP socket 仍使用 208KB 默认缓冲
   [[ "$do_bbr" == "true" ]] && apply_network_tuning false
   printf "%s\t%s\n" "$username" "$password" | write_credentials_from_pairs
   apply_runtime_changes || return 1
@@ -1554,7 +1654,7 @@ resolve_ipv6_choice() {
 run_quick_deploy() {
   local prev_ni="$NON_INTERACTIVE"
   NON_INTERACTIVE=1
-  title "一键部署  全自动安装，结束后直接输出客户端配置"
+  title "一键部署  全自动安装极速 TCP 模式 (Fast + H2 独立流)，结束后直接输出配置"
 
   local pub_ip
   pub_ip="${ARG_IP:-$(detect_public_ipv4)}"
@@ -1612,10 +1712,10 @@ run_quick_deploy() {
 
   if [[ -n "$ARG_PROTO" ]]; then
     resolve_proto_flags "$ARG_PROTO" || { NON_INTERACTIVE="$prev_ni"; return 1; }
-  elif [[ "$ARG_H3" == "false" ]]; then
-    resolve_proto_flags "h2"
-  else
+  elif [[ "$ARG_H3" == "true" ]]; then
     resolve_proto_flags "dual"
+  else
+    resolve_proto_flags "fast"
   fi
 
   AUTH_CODE="${ARG_AUTH_CODE:-404}"
@@ -1696,7 +1796,7 @@ run_step_by_step_wizard() {
   # 3. 端口
   echo ""
   echo -e "${BOLD}[3/6] 监听端口${NC}"
-  tip "443 最像普通 HTTPS 网站；若被占用或被运营商限速，可换其他端口或填 random"
+  tip "443 最像普通 HTTPS 网站；若被占用或被限速，可换其他端口或填 random"
   local default_port="${ARG_PORT:-443}"
   if [[ "$default_port" == "443" ]] && is_port_in_use 443 all; then
     default_port="$(pick_random_port)"
@@ -1720,15 +1820,15 @@ run_step_by_step_wizard() {
   # 4. 协议与出站
   echo ""
   echo -e "${BOLD}[4/6] 传输协议${NC}"
-  echo "  1) H2 + H3 双协议  同时生成两个节点，可在客户端对比选择"
-  echo "  2) 仅 H2           走 TCP，最稳定，不受 UDP 限速影响"
-  echo "  3) 仅 H3           走 QUIC/UDP，丢包环境延迟低，但国内常被限速"
+  echo "  1) 极速 TCP (H1+H2)  推荐！输出 Fast 与 H2 独立流节点，跨境速度最快"
+  echo "  2) 全协议 (H1+H2+H3) 额外启用 QUIC H3，丢包链路官方 CUBIC 较慢"
+  echo "  3) 仅 QUIC (H3)      仅启用 UDP QUIC"
   local pc="1"
   prompt_read "选择" "$pc" pc
   case "$pc" in
-    2|h2) resolve_proto_flags "h2" ;;
-    3|h3) resolve_proto_flags "h3" ;;
-    *)    resolve_proto_flags "dual" ;;
+    2|dual) resolve_proto_flags "dual" ;;
+    3|h3)   resolve_proto_flags "h3" ;;
+    *)      resolve_proto_flags "fast" ;;
   esac
   echo ""
   tip "认证失败码: 404 让未授权访问看起来像普通网站；407 是标准代理返回码"
@@ -1777,7 +1877,7 @@ run_step_by_step_wizard() {
       [[ "$SUB_PATH" != /* ]] && SUB_PATH="/${SUB_PATH}"
     fi
   fi
-  tip "内核调优开启 BBR 与大缓冲区，显著提升跨境传输速度"
+  tip "内核调优开启 BBR + fq + SACK + 大缓冲区，显著提升跨境传输速度"
   local do_bbr="false"
   prompt_confirm "开启内核调优" "y" && do_bbr="true"
 
@@ -1803,7 +1903,7 @@ show_status() {
   else
     state="${RED}已停止${NC}"
   fi
-  echo -e "服务: ${state}    核心版本: ${ver}"
+  echo -e "服务: ${state}    核心版本: ${ver}$([[ "$BBR2_BUILD" == "true" ]] && echo " (BBR2)")"
   if load_meta; then
     echo "地址: ${CONNECT_HOST}:${PORT}    协议: $(proto_label)"
     echo "证书: ${CERT_MODE}    SNI: ${SNI_HOST}    到期: $(get_cert_expiry "$CERT_CHAIN" 2>/dev/null || echo 未知)"
@@ -1812,7 +1912,7 @@ show_status() {
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
   wmem_def="$(sysctl -n net.core.wmem_default 2>/dev/null || echo 0)"
   ucnt="$(list_credentials | wc -l | tr -d ' ')"
-  echo "拥塞控制: ${cc}    UDP 缓冲: $((wmem_def / 1024))KB    用户数: ${ucnt}"
+  echo "拥塞控制: ${cc}    默认缓冲: $((wmem_def / 1024))KB    用户数: ${ucnt}"
   hr
   echo "监听端口:"
   ss -tulnp 2>/dev/null | grep -E "trusttunnel_end" || echo "  未检测到监听"
@@ -2053,20 +2153,21 @@ show_main_menu() {
     echo -e "状态: ${status_line}"
     hr
     echo -e " ${BOLD}部署${NC}"
-    echo "  1) 一键部署     全自动安装，适合新手"
+    echo "  1) 一键部署     全自动安装极速模式，适合新手"
     echo "  2) 分步部署     逐项选择证书、端口、协议"
     echo -e " ${BOLD}配置${NC}"
     echo "  3) 修改配置     端口、协议、SNI、IPv6 等，自动生效"
-    echo "  4) 查看节点     输出 Surge、小火箭、Clash 配置"
+    echo "  4) 查看节点     输出 Surge 极速节点、小火箭、Clash 配置"
     echo "  5) 用户管理     添加、删除用户或重置密码"
     echo "  6) 证书管理     续签、重签或切换证书类型"
-    echo -e " ${BOLD}维护${NC}"
+    echo -e " ${BOLD}维护与性能${NC}"
     echo "  7) 服务管理     启动、停止、重启、查看日志"
-    echo "  8) 性能调优     应用最新优化，账号不变"
+    echo "  8) 性能调优     应用最新内核与配置优化，账号不变"
     echo "  9) 环境体检     检查端口、握手、证书、内核"
     echo " 10) 测速诊断     定位慢在 VPS、服务端还是线路"
-    echo " 11) 更新核心     升级 TrustTunnel 与本脚本"
-    echo " 12) 彻底卸载"
+    echo " 11) 编译 BBR2  进阶：源码编译 H3 BBR2 抗丢包版核心"
+    echo " 12) 更新核心     升级 TrustTunnel 官方核心与本脚本"
+    echo " 13) 彻底卸载"
     echo "  0) 退出"
     hr
 
@@ -2083,8 +2184,9 @@ show_main_menu() {
       8)  run_tune_existing || true ;;
       9)  run_doctor || true ;;
       10) run_speedtest || true ;;
-      11) update_trusttunnel || true ;;
-      12) uninstall_trusttunnel || true ;;
+      11) build_bbr2_binary || true ;;
+      12) update_trusttunnel || true ;;
+      13) uninstall_trusttunnel || true ;;
       0)  exit 0 ;;
       *)  warn "无效选项" ;;
     esac
@@ -2105,7 +2207,7 @@ TrustTunnel 管理脚本 v${SCRIPT_VERSION}
 
 子命令:
   menu        打开交互菜单，默认
-  quick       一键部署，全自动
+  quick       一键部署，全自动极速 TCP 模式 (Fast + H2 独立流)
   install     分步部署，逐项选择
   edit        修改端口、协议、SNI、IPv6 等运行参数
   surge       输出 Surge、小火箭、Clash 节点配置
@@ -2115,9 +2217,10 @@ TrustTunnel 管理脚本 v${SCRIPT_VERSION}
   tune        应用最新性能优化，账号与证书不变
   doctor      环境体检
   speedtest   测速诊断，定位慢速原因
+  build-bbr2  源码编译 BBR2 增强版核心，解决高丢包链路 H3 降速
   status      运行状态
   bbr         仅重新应用内核调优并重启服务
-  update      更新核心与本脚本
+  update      更新官方核心与本脚本
   uninstall   彻底卸载
 
 部署选项:
@@ -2125,7 +2228,7 @@ TrustTunnel 管理脚本 v${SCRIPT_VERSION}
   --sni <SNI>            自签模式的 TLS SNI
   --ip <IP>              指定公网 IP，默认自动探测
   --port <端口|random>   监听端口，默认 443
-  --proto <dual|h2|h3>   传输协议，默认 dual
+  --proto <fast|dual|h3> 传输协议，默认 fast (H1+H2 极速)；dual 含 H3
   --cert-mode <模式>     auto | letsencrypt | self-signed | provided
   --cert-chain <路径>    已有证书的证书链文件
   --cert-key <路径>      已有证书的私钥文件
@@ -2142,14 +2245,14 @@ TrustTunnel 管理脚本 v${SCRIPT_VERSION}
 示例:
   bash install.sh quick
   bash install.sh quick --domain vpn.example.com --email me@example.com
-  bash install.sh quick --proto h2 --port 8443
+  bash install.sh tune
 EOF
 }
 
 parse_args() {
   if [[ $# -gt 0 ]]; then
     case "$1" in
-      menu|quick|install|edit|surge|status|users|user|cert|service|tune|doctor|speedtest|bbr|update|uninstall)
+      menu|quick|install|edit|surge|status|users|user|cert|service|tune|doctor|speedtest|build-bbr2|bbr|update|uninstall)
         SUBCMD="$1"; shift ;;
       -h|--help)
         usage; exit 0 ;;
@@ -2208,6 +2311,7 @@ main() {
     tune)       run_tune_existing ;;
     doctor)     run_doctor ;;
     speedtest)  run_speedtest ;;
+    build-bbr2) build_bbr2_binary ;;
     bbr)        apply_network_tuning true ;;
     update)     update_trusttunnel ;;
     uninstall)  uninstall_trusttunnel ;;

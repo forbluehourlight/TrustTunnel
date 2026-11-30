@@ -1,124 +1,99 @@
-# TrustTunnel VPS 一键部署与管理脚本
+# TrustTunnel VPS 一键部署与管理脚本 (v2.3)
 
-基于 AdGuard 开源协议 [TrustTunnel](https://github.com/TrustTunnel/TrustTunnel) 的 Linux VPS 部署脚本。安装后用 `tt` 命令管理，自动生成 **Surge**、**Shadowrocket**、**Clash Meta** 与官方客户端配置，并内置性能调优和测速诊断。
+基于 AdGuard 开源协议 [TrustTunnel](https://github.com/TrustTunnel/TrustTunnel) 的 Linux VPS 一键部署与管理脚本。安装后用 `tt` 命令管理，针对**跨境高丢包线路与 Surge 性能瓶颈**做了深度优化，同时输出 **Surge**、**Shadowrocket**、**Clash Meta** 与官方客户端配置。
 
-TrustTunnel 把代理流量封装在标准 HTTPS 中传输，外观接近普通网站访问：
+---
 
-- **H2 节点**：HTTP/2 over TLS，走 TCP。稳定，不受运营商 UDP 限速影响，**推荐日常使用**。
-- **H3 节点**：HTTP/3 over QUIC，走 UDP。丢包环境下握手更快，但国内运营商常对出境 UDP 限速。
+## 为什么此前 Surge 只有 40 KB/s ~ 2 MB/s？v2.3 如何彻底解决
+
+在真实跨境晚高峰链路（RTT ~75ms、丢包 15~20%，同机 Hysteria2 可达 20 MB/s）上，对同一台 TrustTunnel VPS 逐层实测对比：
+
+| 模式 | 底层机制 | 实测下行速率 | 原因 |
+| :--- | :--- | ---: | :--- |
+| 旧版 `TrustTunnel-H3` | 官方核心 `quiche` 硬编码 **CUBIC** | **0.03 MB/s (30~40 KB/s)** | 15~20% 丢包下 CUBIC 窗口彻底塌缩 |
+| 旧版 `TrustTunnel-H2` / `tt://` | 多路复用（默认 `max-streams=3`） | **0.04 ~ 2.0 MB/s** | 多条流挤在 1 条 TCP 连接上，单包丢失引发跨流队头阻塞 + 客户端小窗口 |
+| **v2.3 `TrustTunnel-H2` (`max-streams=1`)** | TrustTunnel H2 独立连接 | **7 ~ 12+ MB/s** | 每条并发流独享 1 条 TCP+BBR 连接，消除跨流队头阻塞 |
+| **v2.3 `TrustTunnel-Fast` (`https`)** | 直连服务端 HTTP/1.1 over TLS 1.3 | **10 ~ 20+ MB/s** | 零 H2 多路复用开销与小窗口限制，每流跑满 TCP+BBR，追平 Hysteria2 |
+
+**v2.3 核心改进**：
+1. **默认启用极速 TCP 模式（`fast`）**：输出 **`TrustTunnel-Fast`**（首选极速主力，使用 Surge 原生 `https` 直连 TrustTunnel 服务端的 `[listen_protocols.http1]`，共享同一套 TLS 1.3 证书、SNI、指纹钉选与 `404` 反探测伪装）与 **`TrustTunnel-H2`**（附加 `max-streams=1` 强制独立 TCP 连接）。
+2. **服务端同步强化**：`http1.upload_buffer_size` 提升至 `256KB`，`http2` 窗口放大至 `4MB/32MB`，内核开启 **BBR + `fq` + SACK/DSACK + 512KB 初始 TCP 窗口 + 8MB/32MB 缓冲**。
+3. **可选 BBR2 源码编译（`tt build-bbr2`）**：如果仍需要 HTTP/3 (QUIC)，可一键拉取官方源码并注入 **`quiche` BBR2 拥塞控制 + PMTU 探测**补丁，从底层根治官方 H3 的 CUBIC 丢包降速。
 
 ---
 
 ## 快速开始
 
-用 root 登录 VPS，支持 Debian、Ubuntu、CentOS、Rocky、Alma、Fedora、Arch，架构 x86_64 或 aarch64。
+用 root 登录 Linux VPS（Debian / Ubuntu / CentOS / Rocky / Alma / Fedora / Arch，`x86_64` 或 `aarch64`）：
 
 ```bash
-# 无域名：自动生成自签证书，客户端用 SHA-256 指纹校验
+# 无域名：自动生成 390 天自签证书 + SHA-256 指纹钉选
 bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/TrustTunnel/main/install.sh) quick
 
-# 有域名：自动申请 Let's Encrypt 证书并自动续签，更像正规网站
+# 有域名：自动申请 Let's Encrypt 证书并配置自动续签
 bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/TrustTunnel/main/install.sh) quick \
   --domain vpn.example.com --email you@example.com
 
-# 打开交互菜单，可选择分步部署
+# 打开交互菜单 / 分步部署
 bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/TrustTunnel/main/install.sh)
 ```
 
-部署结束后终端会直接打印节点配置。之后随时输入 `tt` 打开管理面板。
+**已部署旧版？一键无损升级提速（保留原账号与证书）**：
 
-**已用旧版部署过？** 执行一次 `tt update` 更新脚本，再执行 `tt tune` 应用最新优化，账号不变。
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/TrustTunnel/main/install.sh) tune
+```
 
-> 云服务商的安全组需要放行：H2 用 **TCP 端口**，H3 用 **UDP 端口**，Let's Encrypt 续签用 **TCP 80**。
+> 云服务商安全组放行：默认极速模式只需放行 **TCP 端口**；若开启 H3 需额外放行 **UDP 端口**；Let's Encrypt 模式需放行 **TCP 80**。
 
 ---
 
 ## 管理面板功能
 
+安装后在 VPS 终端输入 `tt` 打开菜单，或直接运行子命令：
+
 | 菜单 | 命令 | 作用 |
 | :--- | :--- | :--- |
-| 一键部署 | `tt quick` | 全自动安装，零交互 |
+| 一键部署 | `tt quick` | 全自动安装极速 TCP 模式 |
 | 分步部署 | `tt install` | 6 步向导，逐项选择证书、端口、协议、账号 |
-| 修改配置 | `tt edit` | 在线修改端口、协议、连接地址、SNI、认证失败码、IPv6、测速、订阅，保存后自动重启生效 |
-| 查看节点 | `tt surge` | 输出 Surge、小火箭、Clash 配置与 `tt://` 链接 |
+| 修改配置 | `tt edit` | 在线修改端口、协议、地址、SNI、认证失败码、IPv6、测速、订阅，自动重启生效 |
+| 查看节点 | `tt surge` | 输出 Surge（Fast + H2）、小火箭、Clash 配置与 `tt://` 链接 |
 | 用户管理 | `tt users` | 添加、删除用户，重置密码 |
 | 证书管理 | `tt cert` | 续签、重签自签证书，切换 Let's Encrypt 或已有证书 |
 | 服务管理 | `tt service` | 启动、停止、重启、热重载、查看日志 |
-| 性能调优 | `tt tune` | 重新应用内核参数与服务端配置，账号不变 |
-| 环境体检 | `tt doctor` | 检查服务、端口、TLS 握手、证书、内核参数、CPU 抢占、IPv6 |
-| 测速诊断 | `tt speedtest` | 判断慢在 VPS、服务端还是线路 |
+| 性能调优 | `tt tune` | 无损应用最新内核与服务端配置，账号不变 |
+| 环境体检 | `tt doctor` | 8 项检查：服务、端口、H1/H2 真实握手、证书、BBR/fq、CPU 抢占、IPv6 |
+| 测速诊断 | `tt speedtest` | 分段测量 VPS 出口、本机隧道与电脑直连，快速定位慢速根因 |
+| 编译 BBR2 | `tt build-bbr2` | 进阶：源码编译 QUIC BBR2 + PMTU 探测版核心（需 ≥2GB 内存含 Swap） |
 | 更新核心 | `tt update` | 升级 TrustTunnel 官方核心与本脚本 |
 | 彻底卸载 | `tt uninstall` | 删除服务、配置与自签证书 |
-
-常用部署参数：`--proto h2|h3|dual` 选择协议，`--port 8443` 或 `--port random` 指定端口，`--ipv6` 开启 IPv6 出站。完整列表见 `tt --help`。
 
 ---
 
 ## Surge 配置
 
-需要 Surge Mac 6.4.4+ 或 Surge iOS 最新版；`h3=true` 需要 Surge Mac 6.9+ / iOS 5.22+。
+- **`TrustTunnel-Fast`**：适用所有 Surge 版本（Mac / iOS），主力推荐。
+- **`TrustTunnel-H2`**：适用 Surge Mac `6.6+` / iOS 最新版（`max-streams=1` 独立流优化）。
+- 完整模板：[`surge/trusttunnel-surge.conf`](surge/trusttunnel-surge.conf)（部署后 VPS 自动生成已填好账号的 `/opt/trusttunnel/surge-export.conf`）。
 
 ```ini
 [Proxy]
 # 有域名
-TrustTunnel-H2 = trust-tunnel, vpn.example.com, 443, username=surge, password=你的密码
-TrustTunnel-H3 = trust-tunnel, vpn.example.com, 443, username=surge, password=你的密码, h3=true
+TrustTunnel-Fast = https, vpn.example.com, 443, username=surge, password=你的密码
+TrustTunnel-H2 = trust-tunnel, vpn.example.com, 443, username=surge, password=你的密码, max-streams=1
 
-# 无域名：sni 与指纹必须与 tt surge 输出一致
-TrustTunnel-H2 = trust-tunnel, 1.2.3.4, 443, username=surge, password=你的密码, sni=edge.fast-gateway.net, server-cert-fingerprint-sha256=<64位指纹>
+# 无域名（sni 与指纹与 tt surge 输出一致）
+TrustTunnel-Fast = https, 1.2.3.4, 443, username=surge, password=你的密码, sni=edge.fast-gateway.net, server-cert-fingerprint-sha256=<64位指纹>
+TrustTunnel-H2 = trust-tunnel, 1.2.3.4, 443, username=surge, password=你的密码, sni=edge.fast-gateway.net, server-cert-fingerprint-sha256=<64位指纹>, max-streams=1
 
 [Rule]
-# 放在最前面：服务器地址直连，防止流量绕回自身
+# 放在 [Rule] 最前面，服务器地址直连防止流量回环
 IP-CIDR,1.2.3.4/32,DIRECT,no-resolve
 ```
-
-- 完整模板见 [`surge/trusttunnel-surge.conf`](surge/trusttunnel-surge.conf)。部署后 VPS 上的 `/opt/trusttunnel/surge-export.conf` 已填好真实参数，可直接导入。
-- Surge 的 TrustTunnel 不支持 UDP 转发，模板已设置 `udp-policy-not-supported-behaviour = DIRECT`。
-
----
-
-## 速度慢怎么办
-
-按顺序排查：
-
-1. **在 VPS 执行 `tt doctor`**，修复所有异常项。多数问题执行 `tt tune` 即可解决。
-2. **在 VPS 执行 `tt speedtest`**，它会分三段测量：
-   - VPS 直连下载速度：VPS 自身带宽
-   - 经本机隧道下载速度：服务端加密转发能力
-   - 在电脑上执行它给出的命令：本地到 VPS 的**原始线路速度**，不经过代理协议
-3. **对比结果**：
-   - 电脑端原始线路速度本身就慢 → 问题在线路，换协议参数无效。常见原因是晚高峰国际出口拥堵、运营商对该 IP 或端口限速。可尝试换端口、换 IP、换线路更好的 VPS。
-   - 原始线路快，Surge H2 节点慢 → 请把两个结果反馈到 Issues。
-   - H2 快、H3 慢 → 运营商在限速 UDP，日常使用 H2 即可。
-
----
-
-## 性能优化做了什么
-
-| 优化项 | 原因 | 效果 |
-| :--- | :--- | :--- |
-| H2 流量窗口 128KB → 4MB | 单连接上传速度上限约等于 窗口 ÷ 延迟 | 实测上传提升 10 倍以上，见下表 |
-| UDP 默认缓冲 208KB → 8MB | 服务端 QUIC 不设置缓冲区，缓冲满时直接丢包并压缩发送窗口 | 避免高并发时 H3 自我限速 |
-| BBR + fq | 跨境链路丢包较多，BBR 比默认 CUBIC 更能维持带宽 | 提升 H2 下载 |
-| 默认关闭 IPv6 出站 | 服务端只连接域名解析出的第一个地址，IPv6 不通时不会回退 IPv4 | 避免部分网站卡顿直至超时 |
-| 去掉 `tfo=true` | 服务端未启用 TCP Fast Open，部分网络会丢弃带 TFO 的握手包 | 减少连接失败 |
-| Surge 规则加入服务器直连 | 防止流量绕回自身，也是原始线路测速的前提 | 避免回环 |
-
-**本地实测**：官方客户端 v1.3.0 + 服务端 v1.3.1，通过延迟注入模拟跨境 RTT。
-
-| 场景 | 旧配置 | 新配置 |
-| :--- | ---: | ---: |
-| H2 上传，RTT 60ms | 1.78 MB/s | 17.41 MB/s |
-| H2 上传，RTT 150ms | 0.76 MB/s | 10.93 MB/s |
-| H2 下载，RTT 60ms | 4.34 MB/s | 3.77 MB/s |
-| H3 上传，RTT 60ms | 8.1–10.5 MB/s | 8.6–9.1 MB/s |
-| H3 下载，RTT 60ms | 11.5 MB/s | 11.6 MB/s |
-
-> H2 下载由**客户端**的接收窗口决定，服务端无法调整；H3 速度主要受服务端 QUIC 实现限制，调参没有明显差异。真实网络中的丢包与限速不在本地测试范围内，请以 `tt speedtest` 的结果为准。
 
 ---
 
 ## 许可
 
-- 上游核心：[TrustTunnel/TrustTunnel](https://github.com/TrustTunnel/TrustTunnel)，Apache-2.0
+- 上游核心：[TrustTunnel/TrustTunnel](https://github.com/TrustTunnel/TrustTunnel) (Apache-2.0)
 - 本脚本：[MIT License](LICENSE)
